@@ -95,7 +95,7 @@ export default function Overview({
               <table className="tbl">
                 <thead>
                   <tr>
-                    <th>Truck</th><th>Priority</th><th>ETA</th><th>Load</th><th>Est. wait</th><th>Recommended</th><th />
+                    <th scope="col">Truck</th><th scope="col">Priority</th><th scope="col">ETA</th><th scope="col">Load</th><th scope="col">Est. wait</th><th scope="col">Recommended</th><th scope="col"><span className="sr-only">Action</span></th>
                   </tr>
                 </thead>
                 <tbody>
@@ -114,6 +114,7 @@ export default function Overview({
                             <button
                               type="button"
                               className="btn btn-sm"
+                              aria-label={`Assign ${t.truck_id} to ${rec.recommended_dock}`}
                               disabled={busy}
                               onClick={() => onAssignRecommended(t.truck_id, rec.recommended_dock)}
                             >

@@ -72,12 +72,20 @@ function DockCard({ dock, truck, busy, hasWaiting, onRelease, onMaintenance, onR
               <button
                 type="button"
                 className="btn btn-sm btn-danger"
+                aria-label={`Confirm breakdown for ${dock.dock_id}`}
                 disabled={busy}
                 onClick={() => { setConfirming(false); onBreakdown(dock.dock_id); }}
               >
                 Confirm breakdown
               </button>
-              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setConfirming(false)}>Cancel</button>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                aria-label={`Cancel breakdown for ${dock.dock_id}`}
+                onClick={() => setConfirming(false)}
+              >
+                Cancel
+              </button>
             </span>
           ) : (
             <button type="button" className="btn btn-sm btn-ghost-danger" disabled={busy} onClick={() => setConfirming(true)}>

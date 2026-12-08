@@ -46,6 +46,8 @@ from yard_logic import (  # noqa: E402
 
 MAX_STATE_TRUCKS = 1000
 MAX_STATE_DOCKS = 200
+MAX_REQUEST_BYTES = 1024 * 1024
+MAX_FILENAME_LEN = 120
 
 _DEFAULT_CORS_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
 _env_origins = os.getenv("YARDIQ_CORS_ORIGINS", "")
@@ -63,6 +65,60 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Content-Type"],
 )
+
+
+@app.middleware("http")
+async def security_and_size_middleware(request: Request, call_next: Any) -> Any:
+    """Enforce request body size bounds and attach defensive HTTP security headers."""
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > MAX_REQUEST_BYTES:
+                return JSONResponse(
+                    status_code=413,
+                    content={
+                        "ok": False,
+                        "message": "Request payload exceeds maximum allowed size (1 MB).",
+                        "detail": "Request payload exceeds maximum allowed size (1 MB).",
+                    },
+                )
+        except ValueError:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "message": "Invalid Content-Length header.",
+                    "detail": "Invalid Content-Length header.",
+                },
+            )
+
+    if request.method in ("POST", "PUT", "PATCH"):
+        body = await request.body()
+        if len(body) > MAX_REQUEST_BYTES:
+            return JSONResponse(
+                status_code=413,
+                content={
+                    "ok": False,
+                    "message": "Request payload exceeds maximum allowed size (1 MB).",
+                    "detail": "Request payload exceeds maximum allowed size (1 MB).",
+                },
+            )
+
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if request.url.path != "/api/csv/sample":
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+def _sanitize_filename(filename: str) -> str:
+    """Strip directory traversal segments and control characters from uploaded filenames."""
+    base = Path(filename.replace("\\", "/")).name
+    cleaned = "".join(ch for ch in base if ord(ch) >= 32 and ord(ch) != 127).strip()
+    return cleaned[:MAX_FILENAME_LEN] or "uploaded.csv"
 
 
 @app.exception_handler(HTTPException)
@@ -347,6 +403,7 @@ def create_truck(payload: AddTruckRequest) -> dict[str, Any]:
 @app.post("/api/csv")
 def upload_csv(payload: CsvUploadRequest) -> dict[str, Any]:
     """Parse and validate CSV arrivals before updating yard state."""
+    safe_filename = _sanitize_filename(payload.filename)
     has_client_state = payload.trucks is not None or payload.docks is not None
     existing_trucks, existing_docks = _resolve_state(payload) if has_client_state else get_initial_state()
 
@@ -368,10 +425,10 @@ def upload_csv(payload: CsvUploadRequest) -> dict[str, Any]:
             parsed_trucks,
             target_docks,
             ok=True,
-            message=f"Loaded {len(parsed_trucks)} truck(s) from user-uploaded CSV '{payload.filename}'.",
-            events=[f"CSV loaded: {payload.filename} ({len(parsed_trucks)} trucks)."],
+            message=f"Loaded {len(parsed_trucks)} truck(s) from user-uploaded CSV '{safe_filename}'.",
+            events=[f"CSV loaded: {safe_filename} ({len(parsed_trucks)} trucks)."],
             data_source="USER CSV",
-            source_detail=payload.filename,
+            source_detail=safe_filename,
         )
 
     err_preview = "; ".join(errors[:3]) if errors else "Empty CSV"

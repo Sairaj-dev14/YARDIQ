@@ -397,6 +397,36 @@ class ApiWorkflowTests(unittest.TestCase):
         self.assertEqual(reset["data_source"], "SIMULATED")
         self.assertEqual(reset["kpis"], init["kpis"])
 
+    def test_security_headers_cors_and_payload_limits(self) -> None:
+        res_health = self.client.get("/api/health", headers={"Origin": "http://localhost:5173"})
+        self.assertEqual(res_health.status_code, 200)
+        self.assertEqual(res_health.headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(res_health.headers.get("x-frame-options"), "DENY")
+        self.assertEqual(res_health.headers.get("referrer-policy"), "strict-origin-when-cross-origin")
+        self.assertIn("no-store", res_health.headers.get("cache-control", ""))
+        self.assertEqual(res_health.headers.get("access-control-allow-origin"), "http://localhost:5173")
+
+        # Untrusted origin must not be reflected in ACAO
+        res_evil = self.client.get("/api/health", headers={"Origin": "https://evil.example"})
+        self.assertIsNone(res_evil.headers.get("access-control-allow-origin"))
+
+        # Oversized body (> 1 MB) rejected with 413
+        oversized = self.client.post(
+            "/api/csv",
+            content='{"csv_text":"' + ("A" * (1024 * 1024 + 100)) + '"}',
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(oversized.status_code, 413)
+        self.assertFalse(oversized.json()["ok"])
+
+        # Path-traversal filename sanitized in /api/csv
+        csv_trav = self.client.post(
+            "/api/csv",
+            json={"csv_text": SAMPLE_CSV_TEMPLATE, "filename": "../../secret/shift.csv"},
+        ).json()
+        self.assertTrue(csv_trav["ok"])
+        self.assertEqual(csv_trav["source_detail"], "shift.csv")
+
 
 if __name__ == "__main__":
     unittest.main()

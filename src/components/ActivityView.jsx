@@ -26,6 +26,7 @@ export default function ActivityView({ activity, onClear }) {
             <button
               type="button"
               className="btn btn-sm btn-danger"
+              aria-label="Confirm clear activity history"
               disabled={activity.length === 0}
               onClick={() => {
                 setConfirmClear(false);
@@ -53,7 +54,15 @@ export default function ActivityView({ activity, onClear }) {
         <div className="chipset">
           <span className="chipset-label">Type</span>
           {KINDS.map(([k, label]) => (
-            <button key={k} type="button" className={`chip ${active.includes(k) ? "on" : ""}`} onClick={() => toggle(k)}>{label}</button>
+            <button
+              key={k}
+              type="button"
+              className={`chip ${active.includes(k) ? "on" : ""}`}
+              aria-pressed={active.includes(k)}
+              onClick={() => toggle(k)}
+            >
+              {label}
+            </button>
           ))}
         </div>
       </div>

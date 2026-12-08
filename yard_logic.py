@@ -19,6 +19,9 @@ MIN_SERVICE_MINS = 10
 MAX_SERVICE_MINS = 1440
 MAX_CSV_BYTES = 512 * 1024
 MAX_CSV_ROWS = 1000
+MAX_ID_LEN = 32
+MAX_CARRIER_LEN = 80
+MAX_NOTES_LEN = 300
 
 INITIAL_DOCKS: list[dict[str, Any]] = [
     {
@@ -256,6 +259,16 @@ def _parse_service_mins(raw: Any, *, default: int | None = None) -> tuple[int | 
     return value, None
 
 
+def _has_control_chars(value: str, *, allow_whitespace: bool = False) -> bool:
+    for ch in value:
+        code = ord(ch)
+        if code < 32 or code == 127:
+            if allow_whitespace and ch in ("\t", "\n", "\r"):
+                continue
+            return True
+    return False
+
+
 def _validate_and_build_truck(
     *,
     truck_id: Any,
@@ -276,6 +289,11 @@ def _validate_and_build_truck(
 
     clean_id = truck_id.strip().upper()
     clean_carrier = carrier.strip()
+    if len(clean_id) > MAX_ID_LEN or _has_control_chars(clean_id):
+        return None, f"Truck ID must be at most {MAX_ID_LEN} characters with no control characters."
+    if len(clean_carrier) > MAX_CARRIER_LEN or _has_control_chars(clean_carrier):
+        return None, f"Carrier name must be at most {MAX_CARRIER_LEN} characters with no control characters."
+
     norm_eta = normalize_eta(eta)
     if norm_eta is None:
         return None, "Valid ETA (HH:MM, 00:00-23:59) is required."
@@ -299,6 +317,8 @@ def _validate_and_build_truck(
         return None, svc_err
 
     clean_notes = notes.strip() if isinstance(notes, str) else ""
+    if len(clean_notes) > MAX_NOTES_LEN or _has_control_chars(clean_notes, allow_whitespace=True):
+        return None, f"Notes must be at most {MAX_NOTES_LEN} characters with no control characters."
     return (
         {
             "truck_id": clean_id,
@@ -322,7 +342,12 @@ def _validate_dock_entry(dock: Any, index: int, seen_docks: set[str]) -> str | N
     if not isinstance(dock, dict):
         return f"Dock at index {index} must be an object."
     dock_id = dock.get("dock_id")
-    if not isinstance(dock_id, str) or not dock_id.strip():
+    if (
+        not isinstance(dock_id, str)
+        or not dock_id.strip()
+        or len(dock_id.strip()) > MAX_ID_LEN
+        or _has_control_chars(dock_id)
+    ):
         return f"Dock at index {index} is missing a valid dock_id."
     clean_dock_id = dock_id.strip()
     if clean_dock_id in seen_docks:
@@ -375,7 +400,12 @@ def _validate_truck_entry(truck: Any, index: int, seen_trucks: set[str]) -> str 
     if not isinstance(truck, dict):
         return f"Truck at index {index} must be an object."
     truck_id = truck.get("truck_id")
-    if not isinstance(truck_id, str) or not truck_id.strip():
+    if (
+        not isinstance(truck_id, str)
+        or not truck_id.strip()
+        or len(truck_id.strip()) > MAX_ID_LEN
+        or _has_control_chars(truck_id)
+    ):
         return f"Truck at index {index} is missing a valid truck_id."
     norm_id = truck_id.strip().upper()
     if norm_id in seen_trucks:
@@ -383,7 +413,12 @@ def _validate_truck_entry(truck: Any, index: int, seen_trucks: set[str]) -> str 
     seen_trucks.add(norm_id)
 
     carrier = truck.get("carrier")
-    if not isinstance(carrier, str) or not carrier.strip():
+    if (
+        not isinstance(carrier, str)
+        or not carrier.strip()
+        or len(carrier.strip()) > MAX_CARRIER_LEN
+        or _has_control_chars(carrier)
+    ):
         return f"Truck '{truck_id}' is missing a valid carrier."
     if truck.get("trailer_type") not in TRAILER_TYPES:
         return f"Truck '{truck_id}' has invalid trailer_type '{truck.get('trailer_type')}'."

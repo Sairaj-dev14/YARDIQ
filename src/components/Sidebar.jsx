@@ -12,7 +12,7 @@ export const VIEWS = [
 
 export default function Sidebar({ view, onNavigate, counts, dataSource, sourceDetail }) {
   return (
-    <aside className="rail">
+    <aside className="rail" aria-label="Yard navigation">
       <div className="rail-brand">
         <div className="rail-logo" aria-hidden="true">YQ</div>
         <div className="rail-brand-text">

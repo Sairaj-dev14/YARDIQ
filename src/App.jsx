@@ -157,14 +157,18 @@ export default function App() {
           saved = null;
         }
         if (saved && Array.isArray(saved.trucks) && Array.isArray(saved.docks) && saved.docks.length > 0) {
-          const res = await evaluateYardState(saved.trucks, saved.docks);
-          if (!active) return;
-          applyApiResponse(res, null, saved.dataSource || "SIMULATED", saved.sourceDetail || "Restored Session");
-        } else {
-          const res = await fetchInitialState();
-          if (!active) return;
-          applyApiResponse(res, null, "SIMULATED", "Built-in Sample");
+          try {
+            const res = await evaluateYardState(saved.trucks, saved.docks);
+            if (!active) return;
+            applyApiResponse(res, null, saved.dataSource || "SIMULATED", saved.sourceDetail || "Restored Session");
+            return;
+          } catch {
+            // Stored session was invalid or stale; fall back cleanly to built-in sample data.
+          }
         }
+        const res = await fetchInitialState();
+        if (!active) return;
+        applyApiResponse(res, null, "SIMULATED", "Built-in Sample");
       } catch (err) {
         if (!active) return;
         setFeedback({ ok: false, message: `Failed to initialize yard API: ${err.message}` });
@@ -294,6 +298,7 @@ export default function App() {
 
   return (
     <div className="shell">
+      <a className="skip-link" href="#main-content">Skip to main content</a>
       <Sidebar view={view} onNavigate={navigate} counts={counts} dataSource={dataSource} sourceDetail={sourceDetail} />
 
       <div className="main">
@@ -311,7 +316,11 @@ export default function App() {
         </header>
 
         {feedback && (
-          <div className={`banner ${feedback.ok ? "banner-ok" : "banner-err"}`} role="status">
+          <div
+            className={`banner ${feedback.ok ? "banner-ok" : "banner-err"}`}
+            role={feedback.ok ? "status" : "alert"}
+            aria-live={feedback.ok ? "polite" : "assertive"}
+          >
             <Icon name={feedback.ok ? "check" : "warn"} size={16} />
             <span><strong>{feedback.ok ? "Done." : "Not applied."}</strong> {feedback.message}</span>
             <button type="button" className="banner-close" aria-label="Dismiss message" onClick={() => setFeedback(null)}>
@@ -320,7 +329,7 @@ export default function App() {
           </div>
         )}
 
-        <main className="content">
+        <main id="main-content" tabIndex={-1} className="content">
           {view === "overview" && (
             <Overview
               kpis={kpis}

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 import unittest
 
 from yard_logic import (
+    MAX_CARRIER_LEN,
     MAX_CSV_BYTES,
+    MAX_ID_LEN,
+    MAX_NOTES_LEN,
     SAMPLE_CSV_TEMPLATE,
+    _simulate_queue_schedule,
     add_truck_arrival,
     assign_truck_to_dock,
     auto_assign_next_truck,
@@ -474,7 +479,60 @@ class YardLogicTests(unittest.TestCase):
         self.assertIn("D-03 (Occupied)", rec_reason)
         self.assertIn("D-04 (Maintenance)", rec_reason)
 
+    def test_security_length_and_control_char_validation(self) -> None:
+        trucks, docks = get_initial_state()
+        ok_ctrl, _ = add_truck_arrival(
+            trucks, "TRK-\x001", "Co", "Dry Van", "Inbound", "Standard", "09:00"
+        )
+        self.assertFalse(ok_ctrl)
 
+        ok_long_id, _ = add_truck_arrival(
+            trucks, "T" * (MAX_ID_LEN + 1), "Co", "Dry Van", "Inbound", "Standard", "09:00"
+        )
+        self.assertFalse(ok_long_id)
+
+        ok_long_carrier, _ = add_truck_arrival(
+            trucks, "TRK-701", "C" * (MAX_CARRIER_LEN + 1), "Dry Van", "Inbound", "Standard", "09:00"
+        )
+        self.assertFalse(ok_long_carrier)
+
+        ok_long_notes, _ = add_truck_arrival(
+            trucks,
+            "TRK-702",
+            "ValidCo",
+            "Dry Van",
+            "Inbound",
+            "Standard",
+            "09:00",
+            notes="N" * (MAX_NOTES_LEN + 1),
+        )
+        self.assertFalse(ok_long_notes)
+
+        bad_trucks = [*trucks]
+        bad_trucks[2] = {**bad_trucks[2], "carrier": "Bad\nCarrier"}
+        ok_state, _ = validate_yard_state(bad_trucks, docks)
+        self.assertFalse(ok_state)
+
+    def test_wait_estimation_queue_context_and_invalid_mode(self) -> None:
+        trucks, docks = get_initial_state()
+        with self.assertRaises(ValueError):
+            _simulate_queue_schedule(trucks, docks, mode="unknown")
+
+        # Occupy all available docks so TRK-106 has queued wait estimate
+        smart_allocate_all(trucks, docks)
+        estimates = estimate_wait_times(trucks, docks)
+        self.assertIn("Queued behind active service", estimates["TRK-106"]["reason"])
+
+        # Re-queueing D-01 returns TRK-101 to Waiting
+        ok_requeue, _ = release_dock(trucks, docks, "D-01", mark_completed=False)
+        self.assertTrue(ok_requeue)
+        self.assertEqual(next(t for t in trucks if t["truck_id"] == "TRK-101")["status"], "Waiting")
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("streamlit") is not None and Path(APP_PATH).is_file(),
+    "Optional legacy Streamlit prototype (streamlit / app.py) is not installed.",
+)
 class StreamlitAppTests(unittest.TestCase):
     """End-to-end UI tests using Streamlit AppTest."""
 

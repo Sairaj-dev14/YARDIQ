@@ -23,7 +23,13 @@ function Chips({ label, values, selected, onToggle }) {
     <div className="chipset">
       <span className="chipset-label">{label}</span>
       {values.map((v) => (
-        <button key={v} type="button" className={`chip ${selected.includes(v) ? "on" : ""}`} onClick={() => onToggle(v)}>
+        <button
+          key={v}
+          type="button"
+          className={`chip ${selected.includes(v) ? "on" : ""}`}
+          aria-pressed={selected.includes(v)}
+          onClick={() => onToggle(v)}
+        >
           {v}
         </button>
       ))}
@@ -113,9 +119,17 @@ export default function QueueView({
           <button type="button" className="btn btn-sm btn-primary" onClick={() => setShowForm((s) => !s)}>
             <Icon name={showForm ? "close" : "plus"} size={14} /> {showForm ? "Close" : "Log arrival"}
           </button>
-          <label className={`btn btn-sm ${busy ? "disabled" : ""}`}>
+          <label className={`btn btn-sm file-upload ${busy ? "disabled" : ""}`}>
             <Icon name="upload" size={14} /> Upload CSV
-            <input key={fileKey} type="file" accept=".csv,text/csv" hidden disabled={busy} onChange={fileChange} />
+            <input
+              key={fileKey}
+              type="file"
+              accept=".csv,text/csv"
+              className="sr-only"
+              aria-label="Upload CSV arrivals file"
+              disabled={busy}
+              onChange={fileChange}
+            />
           </label>
           <a className="btn btn-sm" href="/api/csv/sample" download="yardiq_sample_arrivals.csv">
             <Icon name="download" size={14} /> Sample CSV
@@ -125,6 +139,7 @@ export default function QueueView({
               <button
                 type="button"
                 className="btn btn-sm btn-danger"
+                aria-label="Confirm reset yard to sample data"
                 disabled={busy}
                 onClick={() => {
                   setConfirmReset(false);
@@ -144,7 +159,7 @@ export default function QueueView({
           )}
         </PanelHead>
         <p className="panel-foot flush">
-          CSV columns: truck_id, carrier, trailer_type, operation, priority, eta (HH:MM). An invalid file is rejected and the sample data is restored.
+          CSV columns: truck_id, carrier, trailer_type, operation, priority, eta (HH:MM). An invalid file is rejected without modifying the active yard state.
         </p>
 
         {showForm && (
@@ -218,15 +233,15 @@ export default function QueueView({
               <thead>
                 <tr>
                   {COLUMNS.map((c) => (
-                    <th key={c.key} aria-sort={sort.key === c.key ? (sort.dir === "asc" ? "ascending" : "descending") : "none"}>
+                    <th key={c.key} scope="col" aria-sort={sort.key === c.key ? (sort.dir === "asc" ? "ascending" : "descending") : "none"}>
                       <button type="button" className="th-btn" onClick={() => headerClick(c.key)}>
                         {c.label}
-                        <span className={`th-arrow ${sort.key === c.key ? "on" : ""}`}>{sort.key === c.key ? (sort.dir === "asc" ? "↑" : "↓") : ""}</span>
+                        <span className={`th-arrow ${sort.key === c.key ? "on" : ""}`} aria-hidden="true">{sort.key === c.key ? (sort.dir === "asc" ? "↑" : "↓") : ""}</span>
                       </button>
                     </th>
                   ))}
-                  <th>Projected / reason</th>
-                  <th />
+                  <th scope="col">Projected / reason</th>
+                  <th scope="col"><span className="sr-only">Action</span></th>
                 </tr>
               </thead>
               <tbody>

@@ -33,6 +33,7 @@ export default function AllocationView({
                 <button
                   type="button"
                   className={`picker-item ${selectedTruck?.truck_id === t.truck_id ? "active" : ""}`}
+                  aria-pressed={selectedTruck?.truck_id === t.truck_id}
                   onClick={() => onSelectTruck(t.truck_id)}
                 >
                   <span className="picker-top">
@@ -86,7 +87,7 @@ export default function AllocationView({
               <div className="table-wrap">
                 <table className="tbl">
                   <thead>
-                    <tr><th /><th>Dock</th><th>Status</th><th>Trailers</th><th>Cargo</th><th>Fit</th></tr>
+                    <tr><th scope="col"><span className="sr-only">Select</span></th><th scope="col">Dock</th><th scope="col">Status</th><th scope="col">Trailers</th><th scope="col">Cargo</th><th scope="col">Fit</th></tr>
                   </thead>
                   <tbody>
                     {docks.map((d) => {

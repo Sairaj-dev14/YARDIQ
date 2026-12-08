@@ -40,6 +40,7 @@ export default function QueueView({
   const [showForm, setShowForm] = useState(false);
   const [form, setForm] = useState(INITIAL_FORM);
   const [fileKey, setFileKey] = useState(0);
+  const [confirmReset, setConfirmReset] = useState(false);
 
   const toggle = (field, value) =>
     setFilters((f) => ({
@@ -86,13 +87,18 @@ export default function QueueView({
 
   async function submit(e) {
     e.preventDefault();
-    const ok = await onAddTruck(form);
+    const parsedService = Number(form.service_mins);
+    const payload = {
+      ...form,
+      service_mins: Number.isFinite(parsedService) ? Math.trunc(parsedService) : 40,
+    };
+    const ok = await onAddTruck(payload);
     if (ok) setForm(INITIAL_FORM);
   }
 
   async function fileChange(e) {
     const file = e.target.files?.[0];
-    if (!file) return;
+    if (!file || busy) return;
     const text = await file.text();
     await onCsvUpload(text, file.name);
     setFileKey((k) => k + 1);
@@ -114,9 +120,28 @@ export default function QueueView({
           <a className="btn btn-sm" href="/api/csv/sample" download="yardiq_sample_arrivals.csv">
             <Icon name="download" size={14} /> Sample CSV
           </a>
-          <button type="button" className="btn btn-sm btn-ghost" disabled={busy} onClick={onReset}>
-            <Icon name="reset" size={14} /> Reset to sample
-          </button>
+          {confirmReset ? (
+            <span className="confirm">
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                disabled={busy}
+                onClick={() => {
+                  setConfirmReset(false);
+                  onReset();
+                }}
+              >
+                Confirm reset
+              </button>
+              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setConfirmReset(false)}>
+                Cancel
+              </button>
+            </span>
+          ) : (
+            <button type="button" className="btn btn-sm btn-ghost" disabled={busy} onClick={() => setConfirmReset(true)}>
+              <Icon name="reset" size={14} /> Reset to sample
+            </button>
+          )}
         </PanelHead>
         <p className="panel-foot flush">
           CSV columns: truck_id, carrier, trailer_type, operation, priority, eta (HH:MM). An invalid file is rejected and the sample data is restored.
@@ -149,8 +174,8 @@ export default function QueueView({
             <label>ETA (HH:MM)<input className="input mono" value={form.eta} onChange={set("eta")} /></label>
             <label>Service (min)
               <input
-                className="input mono" type="number" min={10} max={180} step={5} value={form.service_mins}
-                onChange={(e) => setForm({ ...form, service_mins: Number(e.target.value) || 40 })}
+                className="input mono" type="number" min={10} max={1440} step={5} value={form.service_mins}
+                onChange={(e) => setForm({ ...form, service_mins: e.target.value })}
               />
             </label>
             <label className="span-2">Notes<input className="input" placeholder="Optional load notes" value={form.notes} onChange={set("notes")} /></label>

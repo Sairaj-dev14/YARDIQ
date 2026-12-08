@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import os
 from pathlib import Path
 import sys
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, PlainTextResponse
+from pydantic import BaseModel, Field, field_validator
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -17,17 +20,18 @@ if str(ROOT_DIR) not in sys.path:
 
 from yard_logic import (  # noqa: E402
     CARGO_TYPES,
+    MAX_CSV_BYTES,
     OPERATIONS,
     PRIORITIES,
     SAMPLE_CSV_TEMPLATE,
     TRAILER_TYPES,
     TRUCK_STATUSES,
+    _simulate_queue_schedule,
     add_truck_arrival,
     assign_truck_to_dock,
     auto_assign_next_truck,
     compare_fcfs_vs_yardiq,
     compute_kpis,
-    estimate_wait_times,
     get_initial_state,
     is_dock_compatible,
     parse_trucks_csv,
@@ -37,9 +41,61 @@ from yard_logic import (  # noqa: E402
     set_dock_maintenance,
     simulate_dock_breakdown,
     smart_allocate_all,
+    validate_yard_state,
+)
+
+MAX_STATE_TRUCKS = 1000
+MAX_STATE_DOCKS = 200
+
+_DEFAULT_CORS_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
+_env_origins = os.getenv("YARDIQ_CORS_ORIGINS", "")
+_CORS_ORIGINS = (
+    [origin.strip() for origin in _env_origins.split(",") if origin.strip()]
+    if _env_origins.strip()
+    else _DEFAULT_CORS_ORIGINS
 )
 
 app = FastAPI(title="YARDIQ API", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type"],
+)
+
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse:
+    """Return consistent JSON errors containing both FastAPI detail and ok/message."""
+    detail = exc.detail if isinstance(exc.detail, str) else "Request failed."
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"ok": False, "message": detail, "detail": exc.detail},
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
+    """Return clear, consistent 422 JSON errors for schema validation failures."""
+    errors = exc.errors()
+    parts = []
+    for err in errors[:3]:
+        loc = ".".join(str(item) for item in err.get("loc", []) if item != "body")
+        msg = err.get("msg", "Invalid value")
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    summary = "; ".join(parts) if parts else "Invalid request payload."
+    return JSONResponse(
+        status_code=422,
+        content={"ok": False, "message": summary, "detail": summary},
+    )
+
+
+def _require_non_blank(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("Value must not be blank.")
+    return cleaned
 
 
 class YardStatePayload(BaseModel):
@@ -51,9 +107,19 @@ class AllocateRequest(YardStatePayload):
     truck_id: str = Field(..., min_length=1)
     dock_id: str = Field(..., min_length=1)
 
+    @field_validator("truck_id", "dock_id")
+    @classmethod
+    def validate_ids(cls, value: str) -> str:
+        return _require_non_blank(value)
+
 
 class DockActionRequest(YardStatePayload):
     dock_id: str = Field(..., min_length=1)
+
+    @field_validator("dock_id")
+    @classmethod
+    def validate_dock_id(cls, value: str) -> str:
+        return _require_non_blank(value)
 
 
 class ReleaseDockRequest(DockActionRequest):
@@ -76,21 +142,36 @@ class AddTruckRequest(YardStatePayload):
     notes: str = ""
 
 
-class CsvUploadRequest(BaseModel):
+class CsvUploadRequest(YardStatePayload):
     csv_text: str = ""
     filename: str = "uploaded.csv"
 
 
 def _resolve_state(payload: YardStatePayload | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Return deep copies of client-supplied yard state or fall back to initial sample data."""
-    default_trucks, default_docks = get_initial_state()
-    if payload is None:
-        return default_trucks, default_docks
+    """Return validated deep copies of client-supplied yard state or fall back to initial data."""
+    if payload is None or (payload.trucks is None and payload.docks is None):
+        return get_initial_state()
 
-    trucks = deepcopy(payload.trucks) if payload.trucks is not None else default_trucks
-    docks = deepcopy(payload.docks) if payload.docks is not None else default_docks
-    if not isinstance(trucks, list) or not isinstance(docks, list) or len(docks) == 0:
-        raise HTTPException(status_code=400, detail="Invalid yard state: docks must be a non-empty list.")
+    if payload.trucks is None or payload.docks is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid yard state: both 'trucks' and 'docks' must be provided together.",
+        )
+
+    if len(payload.trucks) > MAX_STATE_TRUCKS or len(payload.docks) > MAX_STATE_DOCKS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Yard state exceeds supported limits "
+                f"(max {MAX_STATE_TRUCKS} trucks, {MAX_STATE_DOCKS} docks)."
+            ),
+        )
+
+    trucks = deepcopy(payload.trucks)
+    docks = deepcopy(payload.docks)
+    valid, err = validate_yard_state(trucks, docks)
+    if not valid:
+        raise HTTPException(status_code=400, detail=f"Invalid yard state: {err}")
     return trucks, docks
 
 
@@ -123,15 +204,16 @@ def _build_response(
     source_detail: str | None = None,
 ) -> dict[str, Any]:
     """Assemble full computed yard snapshot response reusing yard_logic analytics."""
+    yardiq_schedule = _simulate_queue_schedule(trucks, docks, mode="yardiq")
     response: dict[str, Any] = {
         "ok": ok,
         "message": message,
         "events": events or [],
         "trucks": trucks,
         "docks": docks,
-        "kpis": compute_kpis(trucks, docks),
-        "wait_estimates": estimate_wait_times(trucks, docks),
-        "comparison": compare_fcfs_vs_yardiq(trucks, docks),
+        "kpis": compute_kpis(trucks, docks, _yardiq_schedule=yardiq_schedule),
+        "wait_estimates": yardiq_schedule["estimates"],
+        "comparison": compare_fcfs_vs_yardiq(trucks, docks, _yardiq_schedule=yardiq_schedule),
         "recommendations": _build_recommendations(trucks, docks),
         "options": {
             "trailer_types": TRAILER_TYPES,
@@ -264,18 +346,27 @@ def create_truck(payload: AddTruckRequest) -> dict[str, Any]:
 
 @app.post("/api/csv")
 def upload_csv(payload: CsvUploadRequest) -> dict[str, Any]:
-    """Parse and validate uploaded CSV arrivals; fall back to built-in sample data on error."""
+    """Parse and validate CSV arrivals before updating yard state."""
+    has_client_state = payload.trucks is not None or payload.docks is not None
+    existing_trucks, existing_docks = _resolve_state(payload) if has_client_state else get_initial_state()
+
+    if len(payload.csv_text.encode("utf-8")) > MAX_CSV_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"CSV upload exceeds maximum allowed size ({MAX_CSV_BYTES // 1024} KB).",
+        )
+
     parsed_trucks, errors = parse_trucks_csv(payload.csv_text)
     if parsed_trucks and not errors:
-        _, fresh_docks = get_initial_state()
-        for dock in fresh_docks:
+        target_docks = existing_docks if has_client_state else get_initial_state()[1]
+        for dock in target_docks:
             if dock["status"] == "Occupied":
                 dock["status"] = "Available"
                 dock["assigned_truck"] = None
                 dock["remaining_mins"] = 0
         return _build_response(
             parsed_trucks,
-            fresh_docks,
+            target_docks,
             ok=True,
             message=f"Loaded {len(parsed_trucks)} truck(s) from user-uploaded CSV '{payload.filename}'.",
             events=[f"CSV loaded: {payload.filename} ({len(parsed_trucks)} trucks)."],
@@ -283,14 +374,28 @@ def upload_csv(payload: CsvUploadRequest) -> dict[str, Any]:
             source_detail=payload.filename,
         )
 
-    trucks, docks = get_initial_state()
     err_preview = "; ".join(errors[:3]) if errors else "Empty CSV"
+    if len(errors) > 3:
+        err_preview = f"{err_preview} (+{len(errors) - 3} more)"
+    event_errors = errors[:5]
+    if len(errors) > 5:
+        event_errors.append(f"...and {len(errors) - 5} more validation error(s).")
+
+    if has_client_state:
+        return _build_response(
+            existing_trucks,
+            existing_docks,
+            ok=False,
+            message=f"CSV rejected ({err_preview}). Existing yard state was not modified.",
+            events=event_errors,
+        )
+
     return _build_response(
-        trucks,
-        docks,
+        existing_trucks,
+        existing_docks,
         ok=False,
         message=f"CSV rejected ({err_preview}). Reverted to built-in sample fallback.",
-        events=errors[:5],
+        events=event_errors,
         data_source="SIMULATED",
         source_detail="Built-in Sample Fallback (CSV Error)",
     )
@@ -308,11 +413,20 @@ def download_sample_csv() -> PlainTextResponse:
 
 @app.post("/api/check-compatibility")
 def check_compatibility(payload: AllocateRequest) -> dict[str, Any]:
-    """Check trailer + cargo compatibility for a selected truck and dock."""
+    """Check trailer + cargo compatibility and availability for a selected truck and dock."""
     trucks, docks = _resolve_state(payload)
     truck = next((t for t in trucks if t["truck_id"] == payload.truck_id), None)
+    if truck is None:
+        return {"compatible": False, "reason": f"Truck '{payload.truck_id}' not found."}
     dock = next((d for d in docks if d["dock_id"] == payload.dock_id), None)
-    if truck is None or dock is None:
-        return {"compatible": False, "reason": "Truck or dock not found."}
+    if dock is None:
+        return {"compatible": False, "reason": f"Dock '{payload.dock_id}' not found."}
+
     ok, reason = is_dock_compatible(truck, dock)
-    return {"compatible": ok, "reason": reason}
+    if not ok:
+        return {"compatible": False, "reason": reason}
+    if truck["status"] != "Waiting":
+        return {"compatible": False, "reason": f"Truck '{payload.truck_id}' is '{truck['status']}', not Waiting."}
+    if dock["status"] != "Available":
+        return {"compatible": False, "reason": f"Dock '{payload.dock_id}' is currently '{dock['status']}'."}
+    return {"compatible": True, "reason": "Compatible"}

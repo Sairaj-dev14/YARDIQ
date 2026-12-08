@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   addTruckArrival,
   allocateManual,
@@ -84,6 +84,7 @@ export default function App() {
   const [activity, setActivity] = useState(loadActivity);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
 
   const [selectedTruckId, setSelectedTruckId] = useState("");
   const [selectedDockId, setSelectedDockId] = useState("");
@@ -122,18 +123,20 @@ export default function App() {
   }
 
   function applyApiResponse(res, kind, overrideSource, overrideDetail) {
-    const nextSource = res.data_source || overrideSource || dataSource;
-    const nextDetail = res.source_detail || overrideDetail || sourceDetail;
-    setYard(res);
-    setDataSource(nextSource);
-    setSourceDetail(nextDetail);
-    persistClientSnapshot(res, nextSource, nextDetail);
+    const ok = res?.ok === true;
+    if (ok || !kind) {
+      const nextSource = res.data_source || overrideSource || dataSource;
+      const nextDetail = res.source_detail || overrideDetail || sourceDetail;
+      setYard(res);
+      setDataSource(nextSource);
+      setSourceDetail(nextDetail);
+      persistClientSnapshot(res, nextSource, nextDetail);
+    }
 
-    if (kind && res.message) setFeedback({ ok: res.ok !== false, message: res.message });
+    if (kind && res?.message) setFeedback({ ok, message: res.message });
 
     if (kind) {
-      const ok = res.ok !== false;
-      const texts = Array.isArray(res.events) && res.events.length > 0 ? res.events : !ok && res.message ? [res.message] : [];
+      const texts = Array.isArray(res?.events) && res.events.length > 0 ? res.events : !ok && res?.message ? [res.message] : [];
       if (texts.length > 0) {
         const entries = texts.map((t, i) => makeEntry(classifyEvent(kind, t, i, ok), t)).reverse();
         setActivity((prev) => [...entries, ...prev].slice(0, ACTIVITY_LIMIT));
@@ -206,33 +209,41 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedTruckId, recommendations, availableDocks]);
 
-  // Authoritative compatibility check from the backend for the selected pair.
+  // Authoritative compatibility check from the backend for the selected pair when viewing allocation.
   useEffect(() => {
-    if (!selectedTruckId || !selectedDockId || !yard) {
+    const validSelection =
+      view === "allocation" &&
+      Boolean(yard) &&
+      waitingTrucks.some((t) => t.truck_id === selectedTruckId) &&
+      availableDocks.some((d) => d.dock_id === selectedDockId);
+    if (!validSelection) {
       setPairCheck(null);
       return undefined;
     }
     let live = true;
     checkCompatibility(trucks, docks, selectedTruckId, selectedDockId)
-      .then((r) => live && setPairCheck({ compatible: r.compatible, reason: r.reason }))
+      .then((r) => live && setPairCheck({ compatible: Boolean(r.compatible), reason: r.reason }))
       .catch(() => live && setPairCheck(null));
     return () => {
       live = false;
     };
-  }, [selectedTruckId, selectedDockId, yard, trucks, docks]);
+  }, [view, selectedTruckId, selectedDockId, yard, trucks, docks, waitingTrucks, availableDocks]);
 
   async function runAction(actionFn, kind, overrideSource, overrideDetail) {
+    if (busyRef.current) return false;
+    busyRef.current = true;
     setBusy(true);
     try {
       const res = await actionFn();
       applyApiResponse(res, kind, overrideSource, overrideDetail);
-      return res.ok !== false;
+      return res?.ok === true;
     } catch (err) {
       const message = err.message || "API request failed.";
       setFeedback({ ok: false, message });
       setActivity((prev) => [makeEntry("alert", message), ...prev].slice(0, ACTIVITY_LIMIT));
       return false;
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
@@ -360,8 +371,18 @@ export default function App() {
                 const nextDetail = dataSource === "SIMULATED" ? "Built-in Sample + Manual" : `${sourceDetail} + Manual`;
                 return runAction(() => addTruckArrival(trucks, docks, form), "arrival", dataSource, nextDetail);
               }}
-              onCsvUpload={(csvText, filename) => runAction(() => uploadCsvArrivals(csvText, filename), "arrival")}
-              onReset={() => runAction(() => resetYardState(), "system", "SIMULATED", "Built-in Sample")}
+              onCsvUpload={(csvText, filename) =>
+                runAction(() => {
+                  if (new Blob([csvText]).size > 512 * 1024) {
+                    return Promise.reject(new Error("CSV file exceeds the 512 KB upload limit."));
+                  }
+                  return uploadCsvArrivals(csvText, filename, trucks, docks);
+                }, "arrival")
+              }
+              onReset={() => {
+                setPairCheck(null);
+                return runAction(() => resetYardState(), "system", "SIMULATED", "Built-in Sample");
+              }}
               onAssign={openAllocation}
             />
           )}

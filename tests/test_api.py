@@ -175,6 +175,228 @@ class ApiWorkflowTests(unittest.TestCase):
         self.assertEqual(reset["data_source"], "SIMULATED")
         self.assertEqual(len(reset["trucks"]), 7)
 
+    def test_api_state_validation_and_consistent_error_envelope(self) -> None:
+        state = self.client.get("/api/initial").json()
+
+        # Partial state (trucks without docks) returns 400 with ok=False and message/detail
+        partial = self.client.post("/api/state/evaluate", json={"trucks": state["trucks"]})
+        self.assertEqual(partial.status_code, 400)
+        partial_body = partial.json()
+        self.assertFalse(partial_body["ok"])
+        self.assertIn("provided together", partial_body["detail"])
+        self.assertEqual(partial_body["message"], partial_body["detail"])
+
+        # Corrupted referential state rejected with 400
+        bad_docks = [*state["docks"]]
+        bad_docks[0] = {**bad_docks[0], "assigned_truck": "TRK-GHOST"}
+        corrupt = self.client.post("/api/auto-assign", json={"trucks": state["trucks"], "docks": bad_docks})
+        self.assertEqual(corrupt.status_code, 400)
+        self.assertFalse(corrupt.json()["ok"])
+
+        # Blank dock_id rejected cleanly with 422
+        blank_id = self.client.post(
+            "/api/breakdown",
+            json={"trucks": state["trucks"], "docks": state["docks"], "dock_id": "   "},
+        )
+        self.assertEqual(blank_id.status_code, 422)
+        self.assertFalse(blank_id.json()["ok"])
+
+        # Invalid service_mins rejected on /api/trucks
+        bad_svc = self.client.post(
+            "/api/trucks",
+            json={
+                "trucks": state["trucks"],
+                "docks": state["docks"],
+                "truck_id": "TRK-501",
+                "carrier": "ZeroDuration",
+                "trailer_type": "Dry Van",
+                "cargo_type": "General Freight",
+                "operation": "Inbound",
+                "priority": "Standard",
+                "eta": "10:00",
+                "service_mins": 0,
+            },
+        )
+        self.assertEqual(bad_svc.status_code, 200)
+        self.assertFalse(bad_svc.json()["ok"])
+        self.assertIn("service_mins", bad_svc.json()["message"])
+
+    def test_csv_rejection_preserves_supplied_yard_state(self) -> None:
+        state = self.client.get("/api/initial").json()
+        # Add a custom truck first
+        added = self.client.post(
+            "/api/trucks",
+            json={
+                "trucks": state["trucks"],
+                "docks": state["docks"],
+                "truck_id": "TRK-KEEP",
+                "carrier": "KeepMe Haul",
+                "trailer_type": "Dry Van",
+                "cargo_type": "General Freight",
+                "operation": "Inbound",
+                "priority": "Urgent",
+                "eta": "07:50",
+                "service_mins": 30,
+            },
+        ).json()
+        self.assertTrue(added["ok"])
+
+        # Upload invalid CSV WITH active state -> active state must remain unchanged
+        rejected = self.client.post(
+            "/api/csv",
+            json={
+                "csv_text": "truck_id,carrier\nBAD-1,Broken\n",
+                "filename": "bad.csv",
+                "trucks": added["trucks"],
+                "docks": added["docks"],
+            },
+        ).json()
+        self.assertFalse(rejected["ok"])
+        self.assertEqual(len(rejected["trucks"]), 8)
+        self.assertTrue(any(t["truck_id"] == "TRK-KEEP" for t in rejected["trucks"]))
+
+        # Upload valid CSV WITH active docks -> clears Occupied docks while preserving Maintenance dock D-05
+        accepted = self.client.post(
+            "/api/csv",
+            json={
+                "csv_text": SAMPLE_CSV_TEMPLATE,
+                "filename": "shift.csv",
+                "trucks": added["trucks"],
+                "docks": added["docks"],
+            },
+        ).json()
+        self.assertTrue(accepted["ok"])
+        self.assertEqual(len(accepted["trucks"]), 5)
+        self.assertEqual(next(d for d in accepted["docks"] if d["dock_id"] == "D-05")["status"], "Maintenance")
+        self.assertEqual(next(d for d in accepted["docks"] if d["dock_id"] == "D-01")["status"], "Available")
+
+    def test_check_compatibility_and_complete_demonstration_workflow(self) -> None:
+        # 1. Initial yard overview
+        init = self.client.get("/api/initial").json()
+        self.assertEqual(init["kpis"]["available_docks"], 3)
+        self.assertEqual(init["kpis"]["occupied_docks"], 2)
+        self.assertEqual(init["kpis"]["waiting_trucks"], 4)
+
+        # 2. Add a truck
+        added = self.client.post(
+            "/api/trucks",
+            json={
+                "trucks": init["trucks"],
+                "docks": init["docks"],
+                "truck_id": "TRK-DEMO",
+                "carrier": "Demo Logistics",
+                "trailer_type": "Dry Van",
+                "cargo_type": "General Freight",
+                "operation": "Inbound",
+                "priority": "Standard",
+                "eta": "09:20",
+                "service_mins": 35,
+            },
+        ).json()
+        self.assertTrue(added["ok"])
+        self.assertEqual(added["kpis"]["waiting_trucks"], 5)
+
+        # 3. Allocate an Urgent truck (TRK-103 at 08:40 -> D-06)
+        urgent_alloc = self.client.post(
+            "/api/auto-assign",
+            json={"trucks": added["trucks"], "docks": added["docks"]},
+        ).json()
+        self.assertTrue(urgent_alloc["ok"])
+        self.assertIn("TRK-103", urgent_alloc["message"])
+        self.assertEqual(urgent_alloc["kpis"]["occupied_docks"], 3)
+        self.assertEqual(urgent_alloc["kpis"]["available_docks"], 2)
+
+        # 4. Attempt an incompatible assignment (TRK-105 Reefer/Cold Chain -> D-02 Dry Van/General Freight)
+        compat = self.client.post(
+            "/api/check-compatibility",
+            json={
+                "trucks": urgent_alloc["trucks"],
+                "docks": urgent_alloc["docks"],
+                "truck_id": "TRK-105",
+                "dock_id": "D-02",
+            },
+        ).json()
+        self.assertFalse(compat["compatible"])
+        incompat = self.client.post(
+            "/api/allocate",
+            json={
+                "trucks": urgent_alloc["trucks"],
+                "docks": urgent_alloc["docks"],
+                "truck_id": "TRK-105",
+                "dock_id": "D-02",
+            },
+        ).json()
+        self.assertFalse(incompat["ok"])
+        self.assertEqual(incompat["kpis"]["occupied_docks"], 3)
+
+        # 5. Simulate a dock breakdown on D-01 (displaces TRK-101 and auto-reschedules)
+        brk = self.client.post(
+            "/api/breakdown",
+            json={"trucks": incompat["trucks"], "docks": incompat["docks"], "dock_id": "D-01"},
+        ).json()
+        self.assertTrue(brk["ok"])
+        self.assertEqual(brk["kpis"]["breakdown_docks"], 1)
+        self.assertEqual(brk["kpis"]["offline_docks"], 2)
+        trk101 = next(t for t in brk["trucks"] if t["truck_id"] == "TRK-101")
+        self.assertEqual(trk101["status"], "Docked")
+
+        # 6. Recover broken dock D-01
+        restored = self.client.post(
+            "/api/restore",
+            json={"trucks": brk["trucks"], "docks": brk["docks"], "dock_id": "D-01"},
+        ).json()
+        self.assertTrue(restored["ok"])
+        self.assertEqual(restored["kpis"]["breakdown_docks"], 0)
+        self.assertEqual(restored["kpis"]["offline_docks"], 1)
+
+        # 7. Complete service on TRK-101's new dock
+        trk101_dock = next(t for t in restored["trucks"] if t["truck_id"] == "TRK-101")["assigned_dock"]
+        completed = self.client.post(
+            "/api/release",
+            json={
+                "trucks": restored["trucks"],
+                "docks": restored["docks"],
+                "dock_id": trk101_dock,
+                "mark_completed": True,
+            },
+        ).json()
+        self.assertTrue(completed["ok"])
+        self.assertEqual(next(t for t in completed["trucks"] if t["truck_id"] == "TRK-101")["status"], "Completed")
+        self.assertEqual(completed["kpis"]["completed_trucks"], 2)
+
+        # 8. Import a valid CSV
+        csv_valid = self.client.post(
+            "/api/csv",
+            json={
+                "csv_text": SAMPLE_CSV_TEMPLATE,
+                "filename": "demo.csv",
+                "trucks": completed["trucks"],
+                "docks": completed["docks"],
+            },
+        ).json()
+        self.assertTrue(csv_valid["ok"])
+        self.assertEqual(csv_valid["data_source"], "USER CSV")
+        self.assertEqual(csv_valid["kpis"]["waiting_trucks"], 5)
+
+        # 9. Reject an invalid CSV without changing yard state
+        csv_invalid = self.client.post(
+            "/api/csv",
+            json={
+                "csv_text": "truck_id,carrier,trailer_type,operation,priority,eta\nBAD,Co,Rocket,Inbound,Urgent,99:99\n",
+                "filename": "bad.csv",
+                "trucks": csv_valid["trucks"],
+                "docks": csv_valid["docks"],
+            },
+        ).json()
+        self.assertFalse(csv_invalid["ok"])
+        self.assertEqual([t["truck_id"] for t in csv_invalid["trucks"]], [t["truck_id"] for t in csv_valid["trucks"]])
+
+        # 10. Reset the yard -> repeatable initial state
+        reset = self.client.post("/api/reset").json()
+        self.assertTrue(reset["ok"])
+        self.assertEqual(reset["data_source"], "SIMULATED")
+        self.assertEqual(reset["kpis"], init["kpis"])
+
 
 if __name__ == "__main__":
     unittest.main()

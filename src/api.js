@@ -96,10 +96,15 @@ export function addTruckArrival(trucks, docks, truckInput) {
   });
 }
 
-export function uploadCsvArrivals(csvText, filename) {
+export function uploadCsvArrivals(csvText, filename, trucks = null, docks = null) {
+  const payload = { csv_text: csvText, filename };
+  if (Array.isArray(trucks) && Array.isArray(docks)) {
+    payload.trucks = trucks;
+    payload.docks = docks;
+  }
   return requestJson("/api/csv", {
     method: "POST",
-    body: JSON.stringify({ csv_text: csvText, filename }),
+    body: JSON.stringify(payload),
   });
 }
 

@@ -55,3 +55,10 @@ python -m unittest discover -s tests -v
 2. In Vercel, click **Add New... -> Project** and import the GitHub repository (`main` branch).
 3. Leave framework preset as **Vite** (Vercel reads `package.json`, `vercel.json`, `api/index.py`, and `requirements.txt` automatically).
 4. Click **Deploy** (no environment variables or external database required).
+
+## UI Redesign (`ui-redesign` branch)
+
+The frontend is organized as a six-view operations console (Overview, Docks, Truck Queue, Smart Allocation, Analytics, Activity), with hash routing (`#docks`, `#queue`, ...) and a bottom tab bar on mobile. It uses only the existing `/api/*` endpoints through `src/api.js` (plus the existing `/api/check-compatibility`, now wrapped as `checkCompatibility`). No allocation logic was added to the frontend.
+
+- **Activity history** is a client-side session log (kept in `localStorage`, key `yardiq_activity_v1`) built from the `events`/`message` fields the API already returns. The API is stateless, so there is no server-side history.
+- Wait, turnaround and FCFS comparison figures are labelled as estimates; they come straight from `yard_logic.py`.

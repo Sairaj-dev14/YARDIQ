@@ -102,3 +102,10 @@ export function uploadCsvArrivals(csvText, filename) {
     body: JSON.stringify({ csv_text: csvText, filename }),
   });
 }
+
+export function checkCompatibility(trucks, docks, truckId, dockId) {
+  return requestJson("/api/check-compatibility", {
+    method: "POST",
+    body: JSON.stringify({ trucks, docks, truck_id: truckId, dock_id: dockId }),
+  });
+}

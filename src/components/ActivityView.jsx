@@ -14,13 +14,40 @@ const KINDS = [
 
 export default function ActivityView({ activity, onClear }) {
   const [active, setActive] = useState([]);
+  const [confirmClear, setConfirmClear] = useState(false);
   const toggle = (k) => setActive((a) => (a.includes(k) ? a.filter((x) => x !== k) : [...a, k]));
   const shown = active.length ? activity.filter((a) => active.includes(a.kind)) : activity;
 
   return (
     <section className="panel">
       <PanelHead title="Activity history" meta="Recorded in this browser from backend responses. The API is stateless, so history is not stored server-side.">
-        <button type="button" className="btn btn-sm btn-ghost" disabled={activity.length === 0} onClick={onClear}>Clear log</button>
+        {confirmClear ? (
+          <span className="confirm">
+            <button
+              type="button"
+              className="btn btn-sm btn-danger"
+              disabled={activity.length === 0}
+              onClick={() => {
+                setConfirmClear(false);
+                onClear();
+              }}
+            >
+              Confirm clear
+            </button>
+            <button type="button" className="btn btn-sm btn-ghost" onClick={() => setConfirmClear(false)}>
+              Cancel
+            </button>
+          </span>
+        ) : (
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            disabled={activity.length === 0}
+            onClick={() => setConfirmClear(true)}
+          >
+            Clear log
+          </button>
+        )}
       </PanelHead>
       <div className="filters">
         <div className="chipset">

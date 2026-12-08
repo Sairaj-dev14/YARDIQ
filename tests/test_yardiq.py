@@ -6,6 +6,7 @@ from pathlib import Path
 import unittest
 
 from yard_logic import (
+    MAX_CSV_BYTES,
     SAMPLE_CSV_TEMPLATE,
     add_truck_arrival,
     assign_truck_to_dock,
@@ -15,6 +16,9 @@ from yard_logic import (
     estimate_wait_times,
     filter_trucks,
     get_initial_state,
+    is_dock_compatible,
+    is_valid_eta,
+    normalize_eta,
     parse_trucks_csv,
     recommend_dock_for_truck,
     release_dock,
@@ -22,6 +26,7 @@ from yard_logic import (
     set_dock_maintenance,
     simulate_dock_breakdown,
     smart_allocate_all,
+    validate_yard_state,
 )
 
 APP_PATH = str(Path(__file__).resolve().parent.parent / "app.py")
@@ -259,6 +264,215 @@ class YardLogicTests(unittest.TestCase):
 
         filtered = filter_trucks(trucks, cargo_types=["Hazmat"], search_query="northstar")
         self.assertEqual([t["truck_id"] for t in filtered], ["TRK-108"])
+
+    def test_validate_yard_state_rejects_corrupted_invariants(self) -> None:
+        trucks, docks = get_initial_state()
+        ok, _ = validate_yard_state(trucks, docks)
+        self.assertTrue(ok)
+
+        # Duplicate dock_id
+        dup_docks = [*docks, dict(docks[1])]
+        ok_dup_d, msg_dup_d = validate_yard_state(trucks, dup_docks)
+        self.assertFalse(ok_dup_d)
+        self.assertIn("Duplicate dock_id", msg_dup_d)
+
+        # Case-insensitive duplicate truck_id
+        bad_trucks = [*trucks, {**trucks[2], "truck_id": "trk-103"}]
+        ok_dup_t, msg_dup_t = validate_yard_state(bad_trucks, docks)
+        self.assertFalse(ok_dup_t)
+        self.assertIn("Duplicate truck_id", msg_dup_t)
+
+        # Available dock with stale assigned_truck
+        stale_trucks, stale_docks = get_initial_state()
+        stale_docks[1]["assigned_truck"] = "TRK-104"
+        ok_stale, _ = validate_yard_state(stale_trucks, stale_docks)
+        self.assertFalse(ok_stale)
+
+        # Occupied dock referencing missing truck
+        orphan_trucks, orphan_docks = get_initial_state()
+        orphan_docks[0]["assigned_truck"] = "TRK-MISSING"
+        ok_orphan, msg_orphan = validate_yard_state(orphan_trucks, orphan_docks)
+        self.assertFalse(ok_orphan)
+        self.assertIn("unknown truck", msg_orphan)
+
+        # Two docks claiming the same truck
+        double_trucks, double_docks = get_initial_state()
+        double_docks[1]["status"] = "Occupied"
+        double_docks[1]["assigned_truck"] = "TRK-101"
+        ok_double, msg_double = validate_yard_state(double_trucks, double_docks)
+        self.assertFalse(ok_double)
+        self.assertIn("multiple docks", msg_double)
+
+    def test_assign_prevents_duplicate_and_occupied_reuse(self) -> None:
+        trucks, docks = get_initial_state()
+        # Docked truck cannot be assigned again
+        ok_docked, msg_docked = assign_truck_to_dock(trucks, docks, "TRK-101", "D-02")
+        self.assertFalse(ok_docked)
+        self.assertIn("not Waiting", msg_docked)
+
+        # Occupied dock cannot receive another truck
+        ok_occ, msg_occ = assign_truck_to_dock(trucks, docks, "TRK-104", "D-01")
+        self.assertFalse(ok_occ)
+        self.assertIn("Occupied", msg_occ)
+
+        # Inconsistent waiting truck with pre-set assigned_dock is rejected
+        trucks[3]["assigned_dock"] = "D-02"
+        ok_conflict, _ = assign_truck_to_dock(trucks, docks, "TRK-104", "D-02")
+        self.assertFalse(ok_conflict)
+
+    def test_strict_dock_transitions_and_release_guards(self) -> None:
+        trucks, docks = get_initial_state()
+        # Break D-01, then verify Maintenance cannot bypass restore
+        ok_b, _, _ = simulate_dock_breakdown(trucks, docks, "D-01")
+        self.assertTrue(ok_b)
+        ok_m_on, msg_m_on = set_dock_maintenance(docks, "D-01", maintenance=True)
+        self.assertFalse(ok_m_on)
+        self.assertIn("Breakdown", msg_m_on)
+        ok_m_off, msg_m_off = set_dock_maintenance(docks, "D-01", maintenance=False)
+        self.assertFalse(ok_m_off)
+        self.assertIn("restore", msg_m_off)
+
+        # Cannot restore an Available or Occupied dock
+        ok_r_avail, _ = restore_dock(docks, "D-04")
+        self.assertFalse(ok_r_avail)
+        ok_r_occ, _ = restore_dock(docks, "D-03")
+        self.assertFalse(ok_r_occ)
+
+        # Release rejects orphaned dock reference without silently discarding dock state
+        docks[2]["assigned_truck"] = "TRK-NOPE"
+        ok_rel, msg_rel = release_dock(trucks, docks, "D-03", mark_completed=True)
+        self.assertFalse(ok_rel)
+        self.assertIn("not found", msg_rel)
+        self.assertEqual(docks[2]["status"], "Occupied")
+
+    def test_breakdown_respects_urgent_priority_over_displaced_standard_truck(self) -> None:
+        trucks = [
+            {
+                "truck_id": "TRK-STD",
+                "carrier": "StdCo",
+                "trailer_type": "Dry Van",
+                "cargo_type": "General Freight",
+                "operation": "Inbound",
+                "priority": "Standard",
+                "eta": "08:00",
+                "service_mins": 30,
+                "status": "Docked",
+                "assigned_dock": "D-01",
+                "notes": None,
+            },
+            {
+                "truck_id": "TRK-URG",
+                "carrier": "UrgCo",
+                "trailer_type": "Dry Van",
+                "cargo_type": "General Freight",
+                "operation": "Inbound",
+                "priority": "Urgent",
+                "eta": "09:00",
+                "service_mins": 30,
+                "status": "Waiting",
+                "assigned_dock": None,
+                "notes": "",
+            },
+        ]
+        docks = [
+            {
+                "dock_id": "D-01",
+                "zone": "North",
+                "supported_types": ["Dry Van"],
+                "supported_cargo": ["General Freight"],
+                "status": "Occupied",
+                "assigned_truck": "TRK-STD",
+                "remaining_mins": 15,
+            },
+            {
+                "dock_id": "D-02",
+                "zone": "North",
+                "supported_types": ["Dry Van"],
+                "supported_cargo": ["General Freight"],
+                "status": "Available",
+                "assigned_truck": None,
+                "remaining_mins": 0,
+            },
+        ]
+
+        ok, _, events = simulate_dock_breakdown(trucks, docks, "D-01")
+        self.assertTrue(ok)
+        urg = next(t for t in trucks if t["truck_id"] == "TRK-URG")
+        std = next(t for t in trucks if t["truck_id"] == "TRK-STD")
+        self.assertEqual(urg["status"], "Docked")
+        self.assertEqual(urg["assigned_dock"], "D-02")
+        self.assertEqual(std["status"], "Waiting")
+        self.assertIsNone(std["assigned_dock"])
+        self.assertTrue(any("No compatible available dock for TRK-STD" in e for e in events))
+
+    def test_eta_normalization_and_service_duration_validation(self) -> None:
+        self.assertEqual(normalize_eta("8:05"), "08:05")
+        self.assertFalse(is_valid_eta("8:5"))
+        self.assertFalse(is_valid_eta("25:00"))
+        self.assertFalse(is_valid_eta("12:²0"))
+
+        trucks, _ = get_initial_state()
+        for bad_svc in (0, -10, 5, 2000, True):
+            ok_svc, msg_svc = add_truck_arrival(
+                trucks,
+                truck_id="TRK-BAD-SVC",
+                carrier="TestCo",
+                trailer_type="Dry Van",
+                operation="Inbound",
+                priority="Standard",
+                eta="8:05",
+                service_mins=bad_svc,
+            )
+            self.assertFalse(ok_svc)
+            self.assertIn("service_mins", msg_svc)
+
+        ok_good, _ = add_truck_arrival(
+            trucks,
+            truck_id="TRK-805",
+            carrier="TestCo",
+            trailer_type="Dry Van",
+            operation="Inbound",
+            priority="Standard",
+            eta="8:05",
+            service_mins=25,
+        )
+        self.assertTrue(ok_good)
+        added = next(t for t in trucks if t["truck_id"] == "TRK-805")
+        self.assertEqual(added["eta"], "08:05")
+        self.assertEqual(added["service_mins"], 25)
+
+    def test_csv_bom_extra_columns_and_size_limit(self) -> None:
+        bom_csv = "\ufeff" + SAMPLE_CSV_TEMPLATE
+        parsed, errors = parse_trucks_csv(bom_csv)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(parsed), 5)
+
+        extra_col_csv = (
+            "truck_id,carrier,trailer_type,cargo_type,operation,priority,eta,service_mins\n"
+            "TRK-1,CoA,Dry Van,General Freight,Inbound,Standard,08:00,30,EXTRA_DATA\n"
+        )
+        _, extra_errs = parse_trucks_csv(extra_col_csv)
+        self.assertTrue(any("extra column" in e for e in extra_errs))
+
+        oversized_csv = "truck_id,carrier,trailer_type,operation,priority,eta\n" + ("A" * (MAX_CSV_BYTES + 10))
+        _, size_errs = parse_trucks_csv(oversized_csv)
+        self.assertTrue(any("size limit" in e for e in size_errs))
+
+    def test_incompatibility_and_recommendation_explanations(self) -> None:
+        trucks, docks = get_initial_state()
+        trk103 = next(t for t in trucks if t["truck_id"] == "TRK-103")
+        d02 = next(d for d in docks if d["dock_id"] == "D-02")
+        ok, reason = is_dock_compatible(trk103, d02)
+        self.assertFalse(ok)
+        self.assertIn("Incompatible trailer and cargo", reason)
+
+        # Put D-04 in Maintenance so TRK-105 sees helpful hint about D-03 (Occupied) and D-04 (Maintenance)
+        set_dock_maintenance(docks, "D-04", maintenance=True)
+        trk105 = next(t for t in trucks if t["truck_id"] == "TRK-105")
+        rec, rec_reason = recommend_dock_for_truck(trk105, docks)
+        self.assertIsNone(rec)
+        self.assertIn("D-03 (Occupied)", rec_reason)
+        self.assertIn("D-04 (Maintenance)", rec_reason)
 
 
 class StreamlitAppTests(unittest.TestCase):

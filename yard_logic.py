@@ -15,6 +15,11 @@ PRIORITIES = ["Urgent", "Standard", "Low"]
 TRUCK_STATUSES = ["Waiting", "Docked", "Completed"]
 DOCK_STATUSES = ["Available", "Occupied", "Maintenance", "Breakdown"]
 
+MIN_SERVICE_MINS = 10
+MAX_SERVICE_MINS = 1440
+MAX_CSV_BYTES = 512 * 1024
+MAX_CSV_ROWS = 1000
+
 INITIAL_DOCKS: list[dict[str, Any]] = [
     {
         "dock_id": "D-01",
@@ -184,39 +189,315 @@ def get_initial_state() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
 
 
 def _find_by_id(items: list[dict[str, Any]], key: str, value: str) -> dict[str, Any] | None:
+    target = value.strip()
     for item in items:
-        if item[key] == value:
+        if item.get(key) == target:
             return item
     return None
 
 
-def _eta_to_minutes(eta: str) -> int:
-    """Convert HH:MM string to minutes since midnight for sorting; fallback to high value."""
+def normalize_eta(eta: Any) -> str | None:
+    """Parse and normalize an HH:MM 24-hour time string, or return None if invalid."""
+    if not isinstance(eta, str):
+        return None
     parts = eta.strip().split(":")
-    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-        return int(parts[0]) * 60 + int(parts[1])
-    return 9999
+    if len(parts) != 2:
+        return None
+    hour_str, min_str = parts
+    if not (1 <= len(hour_str) <= 2 and len(min_str) == 2):
+        return None
+    if not (hour_str.isascii() and hour_str.isdigit() and min_str.isascii() and min_str.isdigit()):
+        return None
+    hours, mins = int(hour_str), int(min_str)
+    if not (0 <= hours <= 23 and 0 <= mins <= 59):
+        return None
+    return f"{hours:02d}:{mins:02d}"
 
 
-def is_valid_eta(eta: str) -> bool:
+def is_valid_eta(eta: Any) -> bool:
     """Validate HH:MM 24-hour time string."""
-    parts = eta.strip().split(":")
-    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
-        return False
-    hours, mins = int(parts[0]), int(parts[1])
-    return 0 <= hours <= 23 and 0 <= mins <= 59
+    return normalize_eta(eta) is not None
+
+
+def _eta_to_minutes(eta: Any) -> int:
+    """Convert valid HH:MM string to minutes since midnight; invalid values sort last."""
+    normalized = normalize_eta(eta)
+    if normalized is None:
+        return 9999
+    hours, mins = normalized.split(":")
+    return int(hours) * 60 + int(mins)
+
+
+def _parse_service_mins(raw: Any, *, default: int | None = None) -> tuple[int | None, str | None]:
+    """Validate service_mins as an integer within [MIN_SERVICE_MINS, MAX_SERVICE_MINS]."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        if default is not None:
+            return default, None
+        return None, f"service_mins must be an integer between {MIN_SERVICE_MINS} and {MAX_SERVICE_MINS}."
+    if isinstance(raw, bool):
+        return None, f"Invalid service_mins '{raw}'."
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, float) and raw.is_integer():
+        value = int(raw)
+    elif isinstance(raw, str):
+        try:
+            value = int(raw.strip())
+        except ValueError:
+            return None, f"Invalid service_mins '{raw}'."
+    else:
+        return None, f"Invalid service_mins '{raw}'."
+
+    if not (MIN_SERVICE_MINS <= value <= MAX_SERVICE_MINS):
+        return (
+            None,
+            f"service_mins must be between {MIN_SERVICE_MINS} and {MAX_SERVICE_MINS} minutes (got {value}).",
+        )
+    return value, None
+
+
+def _validate_and_build_truck(
+    *,
+    truck_id: Any,
+    carrier: Any,
+    trailer_type: Any,
+    cargo_type: Any,
+    operation: Any,
+    priority: Any,
+    eta: Any,
+    service_mins: Any = 40,
+    notes: Any = "",
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate and normalize a new Waiting truck record shared by intake and CSV parsing."""
+    if not isinstance(truck_id, str) or not truck_id.strip():
+        return None, "Truck ID is required."
+    if not isinstance(carrier, str) or not carrier.strip():
+        return None, "Carrier name is required."
+
+    clean_id = truck_id.strip().upper()
+    clean_carrier = carrier.strip()
+    norm_eta = normalize_eta(eta)
+    if norm_eta is None:
+        return None, "Valid ETA (HH:MM, 00:00-23:59) is required."
+
+    clean_trailer = trailer_type.strip() if isinstance(trailer_type, str) else ""
+    clean_cargo = cargo_type.strip() if isinstance(cargo_type, str) else ""
+    clean_op = operation.strip() if isinstance(operation, str) else ""
+    clean_priority = priority.strip() if isinstance(priority, str) else ""
+
+    if clean_trailer not in TRAILER_TYPES:
+        return None, f"Invalid trailer type '{trailer_type}'."
+    if clean_cargo not in CARGO_TYPES:
+        return None, f"Invalid cargo type '{cargo_type}'."
+    if clean_op not in OPERATIONS:
+        return None, f"Invalid operation '{operation}'."
+    if clean_priority not in PRIORITIES:
+        return None, f"Invalid priority '{priority}'."
+
+    parsed_svc, svc_err = _parse_service_mins(service_mins)
+    if svc_err is not None or parsed_svc is None:
+        return None, svc_err
+
+    clean_notes = notes.strip() if isinstance(notes, str) else ""
+    return (
+        {
+            "truck_id": clean_id,
+            "carrier": clean_carrier,
+            "trailer_type": clean_trailer,
+            "cargo_type": clean_cargo,
+            "operation": clean_op,
+            "priority": clean_priority,
+            "eta": norm_eta,
+            "service_mins": parsed_svc,
+            "status": "Waiting",
+            "assigned_dock": None,
+            "notes": clean_notes,
+        },
+        None,
+    )
+
+
+def _validate_dock_entry(dock: Any, index: int, seen_docks: set[str]) -> str | None:
+    """Validate schema and local invariants for a single dock dictionary."""
+    if not isinstance(dock, dict):
+        return f"Dock at index {index} must be an object."
+    dock_id = dock.get("dock_id")
+    if not isinstance(dock_id, str) or not dock_id.strip():
+        return f"Dock at index {index} is missing a valid dock_id."
+    clean_dock_id = dock_id.strip()
+    if clean_dock_id in seen_docks:
+        return f"Duplicate dock_id '{clean_dock_id}'."
+    seen_docks.add(clean_dock_id)
+
+    zone = dock.get("zone")
+    if not isinstance(zone, str) or not zone.strip():
+        return f"Dock '{clean_dock_id}' is missing a valid zone."
+
+    status = dock.get("status")
+    if status not in DOCK_STATUSES:
+        return f"Dock '{clean_dock_id}' has invalid status '{status}'."
+
+    supported_types = dock.get("supported_types")
+    if (
+        not isinstance(supported_types, list)
+        or not supported_types
+        or any(t not in TRAILER_TYPES for t in supported_types)
+    ):
+        return f"Dock '{clean_dock_id}' must define valid supported_types."
+
+    supported_cargo = dock.get("supported_cargo")
+    if (
+        not isinstance(supported_cargo, list)
+        or not supported_cargo
+        or any(c not in CARGO_TYPES for c in supported_cargo)
+    ):
+        return f"Dock '{clean_dock_id}' must define valid supported_cargo."
+
+    rem = dock.get("remaining_mins", 0)
+    if isinstance(rem, bool) or not isinstance(rem, int) or rem < 0:
+        return f"Dock '{clean_dock_id}' has invalid remaining_mins '{rem}'."
+
+    assigned_truck = dock.get("assigned_truck")
+    if assigned_truck is not None and (not isinstance(assigned_truck, str) or not assigned_truck.strip()):
+        return f"Dock '{clean_dock_id}' has invalid assigned_truck."
+
+    if status == "Occupied" and not assigned_truck:
+        return f"Occupied dock '{clean_dock_id}' must have an assigned_truck."
+    if status != "Occupied" and assigned_truck is not None:
+        return f"Non-occupied dock '{clean_dock_id}' ({status}) cannot have assigned_truck '{assigned_truck}'."
+    if status != "Occupied" and rem != 0:
+        return f"Non-occupied dock '{clean_dock_id}' ({status}) must have remaining_mins = 0."
+    return None
+
+
+def _validate_truck_entry(truck: Any, index: int, seen_trucks: set[str]) -> str | None:
+    """Validate schema and local invariants for a single truck dictionary."""
+    if not isinstance(truck, dict):
+        return f"Truck at index {index} must be an object."
+    truck_id = truck.get("truck_id")
+    if not isinstance(truck_id, str) or not truck_id.strip():
+        return f"Truck at index {index} is missing a valid truck_id."
+    norm_id = truck_id.strip().upper()
+    if norm_id in seen_trucks:
+        return f"Duplicate truck_id '{truck_id.strip()}'."
+    seen_trucks.add(norm_id)
+
+    carrier = truck.get("carrier")
+    if not isinstance(carrier, str) or not carrier.strip():
+        return f"Truck '{truck_id}' is missing a valid carrier."
+    if truck.get("trailer_type") not in TRAILER_TYPES:
+        return f"Truck '{truck_id}' has invalid trailer_type '{truck.get('trailer_type')}'."
+    if truck.get("cargo_type") not in CARGO_TYPES:
+        return f"Truck '{truck_id}' has invalid cargo_type '{truck.get('cargo_type')}'."
+    if truck.get("operation") not in OPERATIONS:
+        return f"Truck '{truck_id}' has invalid operation '{truck.get('operation')}'."
+    if truck.get("priority") not in PRIORITIES:
+        return f"Truck '{truck_id}' has invalid priority '{truck.get('priority')}'."
+    if not is_valid_eta(truck.get("eta")):
+        return f"Truck '{truck_id}' has invalid eta '{truck.get('eta')}'."
+    if truck.get("status") not in TRUCK_STATUSES:
+        return f"Truck '{truck_id}' has invalid status '{truck.get('status')}'."
+
+    if "service_mins" in truck:
+        _, svc_err = _parse_service_mins(truck.get("service_mins"))
+        if svc_err is not None:
+            return f"Truck '{truck_id}': {svc_err}"
+
+    notes = truck.get("notes")
+    if notes is not None and not isinstance(notes, str):
+        return f"Truck '{truck_id}' notes must be a string."
+
+    assigned_dock = truck.get("assigned_dock")
+    if assigned_dock is not None and (not isinstance(assigned_dock, str) or not assigned_dock.strip()):
+        return f"Truck '{truck_id}' has invalid assigned_dock."
+
+    status = truck.get("status")
+    if status == "Docked" and not assigned_dock:
+        return f"Docked truck '{truck_id}' must have an assigned_dock."
+    if status != "Docked" and assigned_dock is not None:
+        return f"Truck '{truck_id}' with status '{status}' cannot have assigned_dock '{assigned_dock}'."
+    return None
+
+
+def validate_yard_state(trucks: Any, docks: Any) -> tuple[bool, str]:
+    """Validate structure, domain enums, uniqueness, and truck-dock referential integrity."""
+    if not isinstance(trucks, list) or not isinstance(docks, list) or len(docks) == 0:
+        return False, "docks must be a non-empty list and trucks must be a list."
+
+    seen_docks: set[str] = set()
+    docks_by_id: dict[str, dict[str, Any]] = {}
+    for idx, dock in enumerate(docks):
+        err = _validate_dock_entry(dock, idx, seen_docks)
+        if err is not None:
+            return False, err
+        docks_by_id[dock["dock_id"].strip()] = dock
+
+    seen_trucks: set[str] = set()
+    trucks_by_id: dict[str, dict[str, Any]] = {}
+    for idx, truck in enumerate(trucks):
+        err = _validate_truck_entry(truck, idx, seen_trucks)
+        if err is not None:
+            return False, err
+        trucks_by_id[truck["truck_id"].strip()] = truck
+
+    dock_claimants: dict[str, str] = {}
+    truck_claimants: dict[str, str] = {}
+
+    for dock in docks:
+        if dock["status"] != "Occupied":
+            continue
+        dock_id = dock["dock_id"].strip()
+        tid = dock["assigned_truck"].strip()
+        if tid in truck_claimants:
+            return False, f"Truck '{tid}' is assigned to multiple docks ({truck_claimants[tid]}, {dock_id})."
+        truck_claimants[tid] = dock_id
+
+        truck = trucks_by_id.get(tid)
+        if truck is None:
+            return False, f"Dock '{dock_id}' references unknown truck '{tid}'."
+        if truck["status"] != "Docked" or (truck.get("assigned_dock") or "").strip() != dock_id:
+            return False, f"Dock '{dock_id}' and truck '{tid}' assignment state do not match."
+
+    for truck in trucks:
+        if truck["status"] != "Docked":
+            continue
+        tid = truck["truck_id"].strip()
+        did = truck["assigned_dock"].strip()
+        if did in dock_claimants:
+            return False, f"Dock '{did}' has multiple docked trucks ({dock_claimants[did]}, {tid})."
+        dock_claimants[did] = tid
+
+        dock = docks_by_id.get(did)
+        if dock is None:
+            return False, f"Truck '{tid}' references unknown dock '{did}'."
+        if dock["status"] != "Occupied" or (dock.get("assigned_truck") or "").strip() != tid:
+            return False, f"Truck '{tid}' and dock '{did}' assignment state do not match."
+
+    return True, "Valid yard state."
 
 
 def is_dock_compatible(truck: dict[str, Any], dock: dict[str, Any]) -> tuple[bool, str]:
     """Check both trailer type and cargo compatibility for a truck-dock pair."""
-    if truck["trailer_type"] not in dock["supported_types"]:
+    trailer_ok = truck["trailer_type"] in dock["supported_types"]
+    cargo_ok = truck["cargo_type"] in dock["supported_cargo"]
+
+    if not trailer_ok and not cargo_ok:
+        supported_t = ", ".join(dock["supported_types"])
+        supported_c = ", ".join(dock["supported_cargo"])
+        return (
+            False,
+            f"Incompatible trailer and cargo: {truck['truck_id']} "
+            f"({truck['trailer_type']} / {truck['cargo_type']}) cannot use {dock['dock_id']} "
+            f"(supports trailers: {supported_t}; cargo: {supported_c}).",
+        )
+    if not trailer_ok:
         supported = ", ".join(dock["supported_types"])
         return (
             False,
             f"Incompatible trailer: {truck['truck_id']} ({truck['trailer_type']}) "
             f"cannot use {dock['dock_id']} (supports: {supported}).",
         )
-    if truck["cargo_type"] not in dock["supported_cargo"]:
+    if not cargo_ok:
         supported_cargo = ", ".join(dock["supported_cargo"])
         return (
             False,
@@ -230,6 +511,11 @@ def _dock_fit_score(dock: dict[str, Any]) -> tuple[int, str]:
     """Prefer more specialized docks (fewer supported combinations) to keep versatile docks free."""
     breadth = len(dock["supported_types"]) + len(dock["supported_cargo"])
     return (breadth, dock["dock_id"])
+
+
+def _compatible_available_docks(truck: dict[str, Any], docks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return all currently Available docks compatible with the given truck."""
+    return [d for d in docks if d["status"] == "Available" and is_dock_compatible(truck, d)[0]]
 
 
 def explain_dock_selection(
@@ -258,13 +544,32 @@ def recommend_dock_for_truck(
     """Recommend the best available dock for a truck with a clear explanation."""
     available = [d for d in docks if d["status"] == "Available"]
     if not available:
-        return None, "All docks are currently occupied or offline."
+        occupied = sum(1 for d in docks if d["status"] == "Occupied")
+        offline = sum(1 for d in docks if d["status"] in ("Maintenance", "Breakdown"))
+        compat_busy = [
+            f"{d['dock_id']} ({d['status']})" for d in docks if is_dock_compatible(truck, d)[0]
+        ]
+        detail = f" ({occupied} occupied, {offline} offline)"
+        hint = f" Compatible dock(s): {', '.join(compat_busy)}." if compat_busy else ""
+        return None, f"All docks are currently occupied or offline{detail}.{hint}"
+
     compatible = [d for d in available if is_dock_compatible(truck, d)[0]]
     if not compatible:
+        compat_other = [
+            f"{d['dock_id']} ({d['status']})"
+            for d in docks
+            if d["status"] != "Available" and is_dock_compatible(truck, d)[0]
+        ]
+        hint = (
+            f" Compatible dock(s) currently unavailable: {', '.join(compat_other)}."
+            if compat_other
+            else " No dock in this yard supports that trailer/cargo combination."
+        )
         return (
             None,
-            f"No available dock supports {truck['trailer_type']} + {truck['cargo_type']}.",
+            f"No available dock supports {truck['trailer_type']} + {truck['cargo_type']}.{hint}",
         )
+
     best = min(compatible, key=_dock_fit_score)
     return best, explain_dock_selection(truck, best, compatible)
 
@@ -276,58 +581,84 @@ def assign_truck_to_dock(
     dock_id: str,
     reason: str | None = None,
 ) -> tuple[bool, str]:
-    """Assign a waiting truck to a compatible available dock."""
-    truck = _find_by_id(trucks, "truck_id", truck_id)
-    if truck is None:
-        return False, f"Truck '{truck_id}' not found."
-    if truck["status"] != "Waiting":
-        return False, f"Truck '{truck_id}' is '{truck['status']}', not Waiting."
+    """Assign a waiting truck to a compatible available dock with duplicate/conflict guards."""
+    clean_tid = truck_id.strip() if isinstance(truck_id, str) else ""
+    clean_did = dock_id.strip() if isinstance(dock_id, str) else ""
+    if not clean_tid or not clean_did:
+        return False, "Both truck_id and dock_id are required."
 
-    dock = _find_by_id(docks, "dock_id", dock_id)
+    truck = _find_by_id(trucks, "truck_id", clean_tid)
+    if truck is None:
+        return False, f"Truck '{clean_tid}' not found."
+    if truck["status"] != "Waiting":
+        return False, f"Truck '{clean_tid}' is '{truck['status']}', not Waiting."
+    if truck.get("assigned_dock") is not None:
+        return False, f"Truck '{clean_tid}' already has assigned dock '{truck['assigned_dock']}'."
+
+    existing_dock_for_truck = next(
+        (d["dock_id"] for d in docks if d.get("assigned_truck") == clean_tid), None
+    )
+    if existing_dock_for_truck is not None:
+        return False, f"Truck '{clean_tid}' is already assigned to dock '{existing_dock_for_truck}'."
+
+    dock = _find_by_id(docks, "dock_id", clean_did)
     if dock is None:
-        return False, f"Dock '{dock_id}' not found."
+        return False, f"Dock '{clean_did}' not found."
     if dock["status"] != "Available":
-        return False, f"Dock '{dock_id}' is currently '{dock['status']}'."
+        return False, f"Dock '{clean_did}' is currently '{dock['status']}'."
+    if dock.get("assigned_truck") is not None:
+        return False, f"Dock '{clean_did}' already holds assigned truck '{dock['assigned_truck']}'."
+
+    existing_truck_at_dock = next(
+        (
+            t["truck_id"]
+            for t in trucks
+            if t.get("assigned_dock") == clean_did and t.get("status") == "Docked"
+        ),
+        None,
+    )
+    if existing_truck_at_dock is not None:
+        return False, f"Dock '{clean_did}' is already occupied by '{existing_truck_at_dock}'."
 
     compatible, compat_reason = is_dock_compatible(truck, dock)
     if not compatible:
         return False, compat_reason
 
-    available_compat = [
-        d for d in docks if d["status"] == "Available" and is_dock_compatible(truck, d)[0]
-    ]
+    svc_mins, svc_err = _parse_service_mins(truck.get("service_mins", 40), default=40)
+    if svc_err is not None or svc_mins is None:
+        return False, svc_err
+
+    available_compat = _compatible_available_docks(truck, docks)
     selection_reason = reason or explain_dock_selection(truck, dock, available_compat)
 
     truck["status"] = "Docked"
-    truck["assigned_dock"] = dock_id
+    truck["assigned_dock"] = clean_did
     truck["allocation_reason"] = selection_reason
     dock["status"] = "Occupied"
-    dock["assigned_truck"] = truck_id
-    dock["remaining_mins"] = int(truck.get("service_mins", 40))
+    dock["assigned_truck"] = clean_tid
+    dock["remaining_mins"] = svc_mins
     return (
         True,
-        f"Assigned {truck_id} ({truck['priority']} | {truck['cargo_type']}) to {dock_id} ({dock['zone']}). Reason: {selection_reason}",
+        f"Assigned {clean_tid} ({truck['priority']} | {truck['cargo_type']}) to {clean_did} ({dock['zone']}). Reason: {selection_reason}",
     )
 
 
 def _rank_waiting_yardiq(trucks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Order waiting trucks by priority, then ETA ascending, then truck ID."""
-    waiting = [t for t in trucks if t["status"] == "Waiting"]
+    """Order waiting trucks by priority (Urgent > Standard > Low), then ETA ascending, then truck ID."""
+    waiting = [t for t in trucks if t.get("status") == "Waiting"]
     return sorted(
         waiting,
         key=lambda t: (
-            PRIORITY_RANK.get(t["priority"], 99),
-            _eta_to_minutes(t["eta"]),
-            t["truck_id"],
+            PRIORITY_RANK.get(t.get("priority"), 99),
+            _eta_to_minutes(t.get("eta")),
+            t.get("truck_id", ""),
         ),
     )
 
 
 def _find_best_dock(truck: dict[str, Any], docks: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Pick the tightest compatible available dock for a truck."""
-    candidates = [
-        d for d in docks if d["status"] == "Available" and is_dock_compatible(truck, d)[0]
-    ]
+    candidates = _compatible_available_docks(truck, docks)
     if not candidates:
         return None
     return min(candidates, key=_dock_fit_score)
@@ -383,26 +714,37 @@ def release_dock(
     dock_id: str,
     mark_completed: bool = True,
 ) -> tuple[bool, str]:
-    """Release an occupied dock, marking its truck as Completed or returning it to Waiting."""
-    dock = _find_by_id(docks, "dock_id", dock_id)
+    """Release an occupied dock, marking its docked truck as Completed or returning it to Waiting."""
+    clean_did = dock_id.strip() if isinstance(dock_id, str) else ""
+    if not clean_did:
+        return False, "dock_id is required."
+
+    dock = _find_by_id(docks, "dock_id", clean_did)
     if dock is None:
-        return False, f"Dock '{dock_id}' not found."
-    if dock["status"] != "Occupied" or not dock["assigned_truck"]:
-        return False, f"Dock '{dock_id}' is not currently occupied."
+        return False, f"Dock '{clean_did}' not found."
+    if dock["status"] != "Occupied" or not dock.get("assigned_truck"):
+        return False, f"Dock '{clean_did}' is not currently occupied."
 
     truck_id = dock["assigned_truck"]
     truck = _find_by_id(trucks, "truck_id", truck_id)
-    if truck is not None:
-        truck["assigned_dock"] = None
-        truck["status"] = "Completed" if mark_completed else "Waiting"
-        if not mark_completed:
-            truck["allocation_reason"] = f"Returned to queue from {dock_id}."
+    if truck is None:
+        return False, f"Cannot release {clean_did}: assigned truck '{truck_id}' not found in yard state."
+    if truck.get("status") != "Docked" or truck.get("assigned_dock") != clean_did:
+        return (
+            False,
+            f"Cannot release {clean_did}: truck '{truck_id}' is not docked at '{clean_did}'.",
+        )
+
+    truck["assigned_dock"] = None
+    truck["status"] = "Completed" if mark_completed else "Waiting"
+    if not mark_completed:
+        truck["allocation_reason"] = f"Returned to queue from {clean_did}."
 
     dock["status"] = "Available"
     dock["assigned_truck"] = None
     dock["remaining_mins"] = 0
     outcome = "completed" if mark_completed else "returned to Waiting queue"
-    return True, f"Released {dock_id}; {truck_id} {outcome}."
+    return True, f"Released {clean_did}; {truck_id} {outcome}."
 
 
 def set_dock_maintenance(
@@ -410,30 +752,55 @@ def set_dock_maintenance(
     dock_id: str,
     maintenance: bool,
 ) -> tuple[bool, str]:
-    """Toggle a non-occupied dock between Available and Maintenance."""
-    dock = _find_by_id(docks, "dock_id", dock_id)
+    """Transition a dock strictly between Available and Maintenance."""
+    clean_did = dock_id.strip() if isinstance(dock_id, str) else ""
+    if not clean_did:
+        return False, "dock_id is required."
+
+    dock = _find_by_id(docks, "dock_id", clean_did)
     if dock is None:
-        return False, f"Dock '{dock_id}' not found."
-    if dock["status"] == "Occupied":
-        return False, f"Release {dock_id} before changing maintenance status."
+        return False, f"Dock '{clean_did}' not found."
+    if dock["status"] == "Occupied" or dock.get("assigned_truck") is not None:
+        return False, f"Release {clean_did} before changing maintenance status."
 
     if maintenance:
         if dock["status"] == "Maintenance":
-            return False, f"{dock_id} is already in Maintenance."
+            return False, f"{clean_did} is already in Maintenance."
+        if dock["status"] == "Breakdown":
+            return False, f"{clean_did} is in Breakdown state; restore it before placing into Maintenance."
         dock["status"] = "Maintenance"
         dock["remaining_mins"] = 0
-        return True, f"{dock_id} placed into Maintenance."
+        return True, f"{clean_did} placed into Maintenance."
 
     if dock["status"] == "Available":
-        return False, f"{dock_id} is already Available."
+        return False, f"{clean_did} is already Available."
+    if dock["status"] == "Breakdown":
+        return False, f"{clean_did} is in Breakdown state; use restore to recover it."
     dock["status"] = "Available"
     dock["remaining_mins"] = 0
-    return True, f"{dock_id} restored to Available."
+    return True, f"{clean_did} restored to Available."
 
 
 def restore_dock(docks: list[dict[str, Any]], dock_id: str) -> tuple[bool, str]:
     """Restore a Breakdown or Maintenance dock back to Available."""
-    return set_dock_maintenance(docks, dock_id, maintenance=False)
+    clean_did = dock_id.strip() if isinstance(dock_id, str) else ""
+    if not clean_did:
+        return False, "dock_id is required."
+
+    dock = _find_by_id(docks, "dock_id", clean_did)
+    if dock is None:
+        return False, f"Dock '{clean_did}' not found."
+    if dock["status"] == "Occupied" or dock.get("assigned_truck") is not None:
+        return False, f"Release {clean_did} before restoring."
+    if dock["status"] == "Available":
+        return False, f"{clean_did} is already Available."
+    if dock["status"] not in ("Maintenance", "Breakdown"):
+        return False, f"Dock '{clean_did}' cannot be restored from '{dock['status']}'."
+
+    dock["status"] = "Available"
+    dock["assigned_truck"] = None
+    dock["remaining_mins"] = 0
+    return True, f"{clean_did} restored to Available."
 
 
 def simulate_dock_breakdown(
@@ -441,51 +808,77 @@ def simulate_dock_breakdown(
     docks: list[dict[str, Any]],
     dock_id: str,
 ) -> tuple[bool, str, list[str]]:
-    """Simulate sudden dock breakdown, displace any assigned truck, and auto-reschedule."""
-    dock = _find_by_id(docks, "dock_id", dock_id)
+    """Simulate dock breakdown, safely displace any assigned truck, and reschedule by priority."""
+    clean_did = dock_id.strip() if isinstance(dock_id, str) else ""
+    if not clean_did:
+        return False, "dock_id is required.", []
+
+    dock = _find_by_id(docks, "dock_id", clean_did)
     if dock is None:
-        return False, f"Dock '{dock_id}' not found.", []
+        return False, f"Dock '{clean_did}' not found.", []
     if dock["status"] == "Breakdown":
-        return False, f"{dock_id} is already in Breakdown state.", []
+        return False, f"{clean_did} is already in Breakdown state.", []
+
+    displaced_id = dock.get("assigned_truck")
+    displaced_truck: dict[str, Any] | None = None
+    if dock["status"] == "Occupied":
+        if not displaced_id:
+            return False, f"Occupied dock '{clean_did}' has no assigned truck.", []
+        displaced_truck = _find_by_id(trucks, "truck_id", displaced_id)
+        if (
+            displaced_truck is None
+            or displaced_truck.get("status") != "Docked"
+            or displaced_truck.get("assigned_dock") != clean_did
+        ):
+            return (
+                False,
+                f"Cannot trigger breakdown on {clean_did}: assigned truck '{displaced_id}' is inconsistent.",
+                [],
+            )
+    elif displaced_id is not None:
+        return (
+            False,
+            f"Non-occupied dock '{clean_did}' unexpectedly references truck '{displaced_id}'.",
+            [],
+        )
 
     events: list[str] = []
-    displaced_id = dock["assigned_truck"]
-    if dock["status"] == "Occupied" and displaced_id:
-        truck = _find_by_id(trucks, "truck_id", displaced_id)
-        if truck is not None:
-            truck["status"] = "Waiting"
-            truck["assigned_dock"] = None
-            truck["allocation_reason"] = f"Displaced by {dock_id} breakdown; awaiting rescheduling."
-            note_tag = f"[Rescheduled from {dock_id} breakdown]"
-            if note_tag not in truck["notes"]:
-                truck["notes"] = f"{truck['notes']} {note_tag}".strip()
-        events.append(f"Breakdown at {dock_id}: displaced {displaced_id} back to Waiting queue.")
+    if displaced_truck is not None and displaced_id is not None:
+        displaced_truck["status"] = "Waiting"
+        displaced_truck["assigned_dock"] = None
+        displaced_truck["allocation_reason"] = (
+            f"Displaced by {clean_did} breakdown; awaiting rescheduling."
+        )
+        existing_notes = displaced_truck.get("notes") or ""
+        note_tag = f"[Rescheduled from {clean_did} breakdown]"
+        if note_tag not in existing_notes:
+            displaced_truck["notes"] = f"{existing_notes} {note_tag}".strip()
+        events.append(f"Breakdown at {clean_did}: displaced {displaced_id} back to Waiting queue.")
     else:
-        events.append(f"Breakdown triggered at {dock_id} ({dock['zone']}).")
+        events.append(f"Breakdown triggered at {clean_did} ({dock['zone']}).")
 
     dock["status"] = "Breakdown"
     dock["assigned_truck"] = None
     dock["remaining_mins"] = 0
 
-    if displaced_id:
-        displaced_truck = _find_by_id(trucks, "truck_id", displaced_id)
-        if displaced_truck is not None:
-            best_dock = _find_best_dock(displaced_truck, docks)
-            if best_dock is not None:
-                ok, assign_msg = assign_truck_to_dock(
-                    trucks, docks, displaced_id, best_dock["dock_id"]
-                )
-                if ok:
-                    events.append(f"Auto-rescheduled: {assign_msg}")
+    # Allocate waiting trucks strictly in priority + ETA order so Urgent trucks are never preempted.
+    for truck in _rank_waiting_yardiq(trucks):
+        best_dock = _find_best_dock(truck, docks)
+        if best_dock is None:
+            continue
+        ok, assign_msg = assign_truck_to_dock(trucks, docks, truck["truck_id"], best_dock["dock_id"])
+        if ok:
+            if displaced_id is not None and truck["truck_id"] == displaced_id:
+                events.append(f"Auto-rescheduled: {assign_msg}")
             else:
-                events.append(
-                    f"No compatible available dock for {displaced_id}; remains Waiting in priority queue."
-                )
+                events.append(assign_msg)
 
-    _, _, extra_events = smart_allocate_all(trucks, docks)
-    events.extend(extra_events)
+    if displaced_truck is not None and displaced_truck["status"] == "Waiting":
+        events.append(
+            f"No compatible available dock for {displaced_id}; remains Waiting in priority queue."
+        )
 
-    summary = f"Simulated breakdown on {dock_id}; {len(events)} rescheduling event(s) logged."
+    summary = f"Simulated breakdown on {clean_did}; {len(events)} rescheduling event(s) logged."
     return True, summary, events
 
 
@@ -502,43 +895,28 @@ def add_truck_arrival(
     notes: str = "",
 ) -> tuple[bool, str]:
     """Validate and append a new truck arrival to the yard queue."""
-    clean_id = truck_id.strip().upper()
-    clean_carrier = carrier.strip()
-    clean_eta = eta.strip()
-
-    if not clean_id:
-        return False, "Truck ID is required."
-    if not clean_carrier:
-        return False, "Carrier name is required."
-    if not clean_eta or not is_valid_eta(clean_eta):
-        return False, "Valid ETA (HH:MM, 00:00-23:59) is required."
-    if any(t["truck_id"].upper() == clean_id for t in trucks):
-        return False, f"Truck ID '{clean_id}' already exists."
-    if trailer_type not in TRAILER_TYPES:
-        return False, f"Invalid trailer type '{trailer_type}'."
-    if cargo_type not in CARGO_TYPES:
-        return False, f"Invalid cargo type '{cargo_type}'."
-    if operation not in OPERATIONS:
-        return False, f"Invalid operation '{operation}'."
-    if priority not in PRIORITIES:
-        return False, f"Invalid priority '{priority}'."
-
-    trucks.append(
-        {
-            "truck_id": clean_id,
-            "carrier": clean_carrier,
-            "trailer_type": trailer_type,
-            "cargo_type": cargo_type,
-            "operation": operation,
-            "priority": priority,
-            "eta": clean_eta,
-            "service_mins": max(10, int(service_mins)),
-            "status": "Waiting",
-            "assigned_dock": None,
-            "notes": notes.strip(),
-        }
+    new_truck, err = _validate_and_build_truck(
+        truck_id=truck_id,
+        carrier=carrier,
+        trailer_type=trailer_type,
+        cargo_type=cargo_type,
+        operation=operation,
+        priority=priority,
+        eta=eta,
+        service_mins=service_mins,
+        notes=notes,
     )
-    return True, f"Logged arrival {clean_id} ({clean_carrier}, {cargo_type}) into Waiting queue."
+    if err is not None or new_truck is None:
+        return False, err or "Invalid truck data."
+
+    if any(t["truck_id"].upper() == new_truck["truck_id"] for t in trucks):
+        return False, f"Truck ID '{new_truck['truck_id']}' already exists."
+
+    trucks.append(new_truck)
+    return (
+        True,
+        f"Logged arrival {new_truck['truck_id']} ({new_truck['carrier']}, {new_truck['cargo_type']}) into Waiting queue.",
+    )
 
 
 def _simulate_queue_schedule(
@@ -547,9 +925,10 @@ def _simulate_queue_schedule(
     mode: str,
 ) -> dict[str, Any]:
     """Simulate waiting queue execution under 'yardiq' or 'fcfs' dispatch rules."""
-    operational_docks = [
-        d for d in docks if d["status"] in ("Available", "Occupied")
-    ]
+    if mode not in ("yardiq", "fcfs"):
+        raise ValueError(f"Unsupported simulation mode '{mode}'. Expected 'yardiq' or 'fcfs'.")
+
+    operational_docks = [d for d in docks if d["status"] in ("Available", "Occupied")]
     dock_free_at: dict[str, int] = {
         d["dock_id"]: (int(d.get("remaining_mins", 25)) if d["status"] == "Occupied" else 0)
         for d in operational_docks
@@ -557,7 +936,10 @@ def _simulate_queue_schedule(
 
     waiting = [t for t in trucks if t["status"] == "Waiting"]
     if mode == "fcfs":
-        ordered = sorted(waiting, key=lambda t: (_eta_to_minutes(t["eta"]), t["truck_id"]))
+        ordered = sorted(
+            waiting,
+            key=lambda t: (_eta_to_minutes(t["eta"]), t["truck_id"]),
+        )
     else:
         ordered = _rank_waiting_yardiq(waiting)
 
@@ -570,10 +952,20 @@ def _simulate_queue_schedule(
     for truck in ordered:
         compat_docks = [d for d in operational_docks if is_dock_compatible(truck, d)[0]]
         if not compat_docks:
+            offline_compat = [
+                f"{d['dock_id']} ({d['status']})"
+                for d in docks
+                if d["status"] in ("Maintenance", "Breakdown") and is_dock_compatible(truck, d)[0]
+            ]
+            hint = (
+                f" Compatible offline dock(s): {', '.join(offline_compat)}."
+                if offline_compat
+                else ""
+            )
             estimates[truck["truck_id"]] = {
                 "est_wait_mins": None,
                 "projected_dock": "No compatible dock",
-                "reason": f"No operational dock supports {truck['trailer_type']} + {truck['cargo_type']}.",
+                "reason": f"No operational dock supports {truck['trailer_type']} + {truck['cargo_type']}.{hint}",
             }
             unassignable += 1
             continue
@@ -588,7 +980,12 @@ def _simulate_queue_schedule(
             )
             earliest_time = dock_free_at[chosen["dock_id"]]
             tied_docks = [d for d in compat_docks if dock_free_at[d["dock_id"]] == earliest_time]
-            reason = explain_dock_selection(truck, chosen, tied_docks)
+            base_reason = explain_dock_selection(truck, chosen, tied_docks)
+            reason = (
+                f"Queued behind active service (~{earliest_time} min wait); {base_reason}"
+                if earliest_time > 0
+                else base_reason
+            )
 
         wait_mins = dock_free_at[chosen["dock_id"]]
         svc = int(truck.get("service_mins", 40))
@@ -634,10 +1031,16 @@ def estimate_wait_times(
 def compare_fcfs_vs_yardiq(
     trucks: list[dict[str, Any]],
     docks: list[dict[str, Any]],
+    *,
+    _yardiq_schedule: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compare FCFS (by ETA) vs YARDIQ (priority + cargo/trailer fit) on the current queue."""
     fcfs = _simulate_queue_schedule(trucks, docks, mode="fcfs")
-    yardiq = _simulate_queue_schedule(trucks, docks, mode="yardiq")
+    yardiq = (
+        _yardiq_schedule
+        if _yardiq_schedule is not None
+        else _simulate_queue_schedule(trucks, docks, mode="yardiq")
+    )
     return {
         "fcfs": fcfs,
         "yardiq": yardiq,
@@ -650,7 +1053,16 @@ def compare_fcfs_vs_yardiq(
 
 def parse_trucks_csv(csv_text: str) -> tuple[list[dict[str, Any]], list[str]]:
     """Parse and validate truck arrivals from CSV text, returning (trucks, errors)."""
-    reader = csv.DictReader(io.StringIO(csv_text.strip()))
+    if not isinstance(csv_text, str):
+        return [], ["Uploaded CSV payload must be text."]
+    if len(csv_text.encode("utf-8")) > MAX_CSV_BYTES:
+        return [], [f"Uploaded CSV exceeds the {MAX_CSV_BYTES // 1024} KB size limit."]
+
+    cleaned_text = csv_text.lstrip("\ufeff").strip()
+    if not cleaned_text:
+        return [], ["Uploaded CSV is empty or missing a header row."]
+
+    reader = csv.DictReader(io.StringIO(cleaned_text))
     if not reader.fieldnames:
         return [], ["Uploaded CSV is empty or missing a header row."]
 
@@ -665,61 +1077,44 @@ def parse_trucks_csv(csv_text: str) -> tuple[list[dict[str, Any]], list[str]]:
     seen_ids: set[str] = set()
 
     for idx, raw_row in enumerate(reader, start=2):
-        row = {k.strip().lower(): (v or "").strip() for k, v in raw_row.items() if k}
-        truck_id = row.get("truck_id", "").upper()
-        carrier = row.get("carrier", "")
-        trailer_type = row.get("trailer_type", "")
-        cargo_type = row.get("cargo_type") or "General Freight"
-        operation = row.get("operation", "")
-        priority = row.get("priority", "")
-        eta = row.get("eta", "")
-        notes = row.get("notes", "")
-        raw_svc = row.get("service_mins", "")
+        if idx - 1 > MAX_CSV_ROWS:
+            errors.append(f"CSV exceeds maximum allowed {MAX_CSV_ROWS} truck rows.")
+            break
+        if None in raw_row:
+            errors.append(f"Row {idx}: unexpected extra column(s) beyond header.")
+            continue
 
+        row = {k.strip().lower(): (v or "").strip() for k, v in raw_row.items() if k}
+        truck_id = row.get("truck_id", "")
+        carrier = row.get("carrier", "")
+        eta = row.get("eta", "")
         if not truck_id or not carrier or not eta:
             errors.append(f"Row {idx}: truck_id, carrier, and eta are required.")
             continue
-        if not is_valid_eta(eta):
-            errors.append(f"Row {idx}: invalid ETA '{eta}' (expected HH:MM).")
-            continue
-        if truck_id in seen_ids:
-            errors.append(f"Row {idx}: duplicate truck_id '{truck_id}'.")
-            continue
-        if trailer_type not in TRAILER_TYPES:
-            errors.append(f"Row {idx}: invalid trailer_type '{trailer_type}'.")
-            continue
-        if cargo_type not in CARGO_TYPES:
-            errors.append(f"Row {idx}: invalid cargo_type '{cargo_type}'.")
-            continue
-        if operation not in OPERATIONS:
-            errors.append(f"Row {idx}: invalid operation '{operation}'.")
-            continue
-        if priority not in PRIORITIES:
-            errors.append(f"Row {idx}: invalid priority '{priority}'.")
+
+        norm_id = truck_id.strip().upper()
+        if norm_id in seen_ids:
+            errors.append(f"Row {idx}: duplicate truck_id '{norm_id}'.")
             continue
 
-        try:
-            service_mins = max(10, int(raw_svc)) if raw_svc else 40
-        except ValueError:
-            errors.append(f"Row {idx}: invalid service_mins '{raw_svc}'.")
-            continue
-
-        seen_ids.add(truck_id)
-        trucks.append(
-            {
-                "truck_id": truck_id,
-                "carrier": carrier,
-                "trailer_type": trailer_type,
-                "cargo_type": cargo_type,
-                "operation": operation,
-                "priority": priority,
-                "eta": eta,
-                "service_mins": service_mins,
-                "status": "Waiting",
-                "assigned_dock": None,
-                "notes": notes,
-            }
+        raw_svc = row.get("service_mins", "")
+        parsed_truck, err = _validate_and_build_truck(
+            truck_id=truck_id,
+            carrier=carrier,
+            trailer_type=row.get("trailer_type", ""),
+            cargo_type=row.get("cargo_type") or "General Freight",
+            operation=row.get("operation", ""),
+            priority=row.get("priority", ""),
+            eta=eta,
+            service_mins=raw_svc if raw_svc else 40,
+            notes=row.get("notes", ""),
         )
+        if err is not None or parsed_truck is None:
+            errors.append(f"Row {idx}: {err}")
+            continue
+
+        seen_ids.add(norm_id)
+        trucks.append(parsed_truck)
 
     if not trucks and not errors:
         errors.append("CSV contained a header but no truck rows.")
@@ -752,7 +1147,12 @@ def filter_trucks(
     return results
 
 
-def compute_kpis(trucks: list[dict[str, Any]], docks: list[dict[str, Any]]) -> dict[str, Any]:
+def compute_kpis(
+    trucks: list[dict[str, Any]],
+    docks: list[dict[str, Any]],
+    *,
+    _yardiq_schedule: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Compute summary yard KPIs and average waiting-time estimates."""
     total_docks = len(docks)
     available_docks = sum(1 for d in docks if d["status"] == "Available")
@@ -769,7 +1169,11 @@ def compute_kpis(trucks: list[dict[str, Any]], docks: list[dict[str, Any]]) -> d
     docked_trucks = sum(1 for t in trucks if t["status"] == "Docked")
     completed_trucks = sum(1 for t in trucks if t["status"] == "Completed")
 
-    sched = _simulate_queue_schedule(trucks, docks, mode="yardiq")
+    sched = (
+        _yardiq_schedule
+        if _yardiq_schedule is not None
+        else _simulate_queue_schedule(trucks, docks, mode="yardiq")
+    )
 
     return {
         "total_docks": total_docks,

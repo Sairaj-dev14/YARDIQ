@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Node / Vite / Vercel
+node_modules/
+dist/
+.vite/
+.vercel/
+
+# Environment & secrets
+.env
+.env.*
+.streamlit/secrets.toml
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Audit archives
+YARDIQ_AUDIT.zip
+YARDIQ_BACKEND.zip
+YARDIQ_FRONTEND.zip
+YARDIQ_MIGRATED_AUDIT.zip
